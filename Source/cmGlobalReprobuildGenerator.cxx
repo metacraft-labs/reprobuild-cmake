@@ -5928,6 +5928,129 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             }
           }
         }
+        // The module-definition file the link line names (`/DEF:` from
+        // CMAKE_LINK_DEF_FILE_FLAG, which GetTargetFlags adds below). When
+        // CMake generates it -- WINDOWS_EXPORT_ALL_SYMBOLS, or more than one
+        // `.def` source -- an action of its own writes it before the link,
+        // as Ninja's pre-link `cmake -E __create_def` step does
+        // (cmNinjaNormalTargetGenerator::WriteLinkStatement). Otherwise it
+        // is the target's one `.def` source. Either way the link declares
+        // it as an input. See spec/CMake-Reprobuild-Generator.md
+        // (reprobuild-pm), "Generated module-definition files".
+        std::string moduleDefinitionInput;
+        std::string moduleDefinitionLinkPath;
+        if (cmGeneratorTarget::ModuleDefinitionInfo const* mdi =
+              gt->GetModuleDefinitionInfo(config)) {
+          if (!mdi->DefFile.empty()) {
+            moduleDefinitionLinkPath =
+              ReprobuildRelativeTo(binaryDir, mdi->DefFile);
+            moduleDefinitionInput = mdi->DefFileGenerated
+              ? ReprobuildConfigFullPath(binaryDir, mdi->DefFile, config,
+                                         multiConfig)
+              : moduleDefinitionLinkPath;
+          }
+          if (mdi->DefFileGenerated) {
+            ReprobuildAction createDef;
+            createDef.Id = ReprobuildSafeId(
+              cmStrCat("create-def-", gt->GetName(), configSuffix));
+            createDef.Var =
+              ReprobuildNimIdent("action", nextActionVar++, createDef.Id);
+            // What `__create_def` reads, one path per line: the target's
+            // objects when it exports all its symbols (only `.obj` files,
+            // as Ninja lists them), then its `.def` sources, which it
+            // merges. Written at generate time beside the `.def`, only when
+            // its content changes.
+            std::string const objectList =
+              cmStrCat(moduleDefinitionInput, ".objs");
+            std::vector<std::string> listed;
+            if (mdi->WindowsExportAllSymbols) {
+              for (std::string const& object : linkObjects) {
+                if (cmHasLiteralSuffix(object, ".obj")) {
+                  listed.push_back(object);
+                }
+              }
+            }
+            for (cmSourceFile const* defSource : mdi->Sources) {
+              listed.push_back(defSource->GetFullPath());
+            }
+            std::string const objectListFull =
+              cmStrCat(binaryDir, "/", objectList);
+            cmSystemTools::MakeDirectory(
+              cmSystemTools::GetFilenamePath(objectListFull));
+            {
+              cmGeneratedFileStream fout(objectListFull);
+              fout.SetCopyIfDifferent(true);
+              for (std::string const& path : listed) {
+                fout << path << "\n";
+              }
+              if (!fout) {
+                this->GetCMakeInstance()->IssueMessage(
+                  MessageType::FATAL_ERROR,
+                  cmStrCat("Could not write the Reprobuild module-definition "
+                           "object list: ",
+                           objectListFull));
+                return;
+              }
+            }
+            createDef.Inputs = listed;
+            createDef.Inputs.push_back(objectList);
+            // A cross-config link declares no outputs; neither does the
+            // step before it, which is then not cached (as its symlink step).
+            if (declareOutputs) {
+              createDef.Outputs = { moduleDefinitionInput };
+            } else {
+              createDef.Cacheable = false;
+            }
+            ReprobuildAppendCleanFile(cleanFiles, binaryDir,
+                                      moduleDefinitionInput);
+            createDef.Inline = true;
+            createDef.InlineArgv = {
+              cmSystemTools::GetCMakeCommand(), "-E",
+              cmGlobalReprobuildGenerator::CreateModuleDefinitionCommand(),
+              moduleDefinitionInput, objectList
+            };
+            // Off Windows `__create_def` reads COFF symbols with llvm-nm
+            // (bindexplib.cxx); on Windows it reads the objects itself and
+            // uses nm only for LLVM bitcode. Ninja passes CMAKE_NM the same
+            // way.
+            std::string const nm =
+              lg->GetMakefile()->GetSafeDefinition("CMAKE_NM");
+            if (!nm.empty()) {
+              createDef.InlineArgv.push_back(cmStrCat("--nm=", nm));
+            }
+#ifndef _WIN32
+            else if (mdi->WindowsExportAllSymbols) {
+              this->GetCMakeInstance()->IssueMessage(
+                MessageType::FATAL_ERROR,
+                cmStrCat("Reprobuild cannot write the module-definition file "
+                         "of target '",
+                         gt->GetName(),
+                         "' (WINDOWS_EXPORT_ALL_SYMBOLS): off Windows, "
+                         "CMake reads the objects' symbols with llvm-nm, "
+                         "and CMAKE_NM is not set."));
+              return;
+            }
+#endif
+            createDef.InlineCwd = binaryDir;
+            for (ReprobuildAction const& compile : target.CompileActions) {
+              ReprobuildAppendUnique(createDef.Deps, compile.Id);
+            }
+            for (std::string const& deviceLinkAction :
+                 cudaDeviceLinkActionIds) {
+              ReprobuildAppendUnique(createDef.Deps, deviceLinkAction);
+            }
+            // Object-library objects are built by other targets' compiles,
+            // which linkDependencyActions names; Ninja also runs the step
+            // after the target's own pre-link commands.
+            for (std::string const& depAction : linkDependencyActions) {
+              ReprobuildAppendUnique(createDef.Deps, depAction);
+            }
+            for (ReprobuildAction const& preLink : target.PreLinkActions) {
+              ReprobuildAppendUnique(createDef.Deps, preLink.Id);
+            }
+            target.PreLinkActions.push_back(std::move(createDef));
+          }
+        }
         for (std::string const& depAction : linkDependencyActions) {
           for (ReprobuildAction& preLink : target.PreLinkActions) {
             ReprobuildAppendUnique(preLink.Deps, depAction);
@@ -6259,11 +6382,27 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                        "which is incompatible with HCR linkgraph evidence."));
             return;
           }
+          // A multi-config build keeps the generated module-definition file
+          // in the configuration's directory, where its action writes it;
+          // the flag CMake spelled names the configuration-less path.
+          if (moduleDefinitionInput != moduleDefinitionLinkPath) {
+            for (std::string& arg : linkArgs) {
+              if (cmHasSuffix(arg, moduleDefinitionLinkPath)) {
+                arg = cmStrCat(
+                  arg.substr(0, arg.size() - moduleDefinitionLinkPath.size()),
+                  moduleDefinitionInput);
+              }
+            }
+          }
           target.LinkAction.ToolId = ReprobuildToolId(linkLang);
           target.LinkAction.Args = linkArgs;
           target.LinkAction.Inputs = linkObjects;
           for (std::string const& linkLibraryInput : linkLibraryInputs) {
             ReprobuildAppendUnique(target.LinkAction.Inputs, linkLibraryInput);
+          }
+          if (!moduleDefinitionInput.empty()) {
+            ReprobuildAppendUnique(target.LinkAction.Inputs,
+                                   moduleDefinitionInput);
           }
           if (declareOutputs) {
             target.LinkAction.Outputs = { realOutput };

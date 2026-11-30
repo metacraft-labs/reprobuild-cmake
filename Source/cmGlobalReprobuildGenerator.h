@@ -103,6 +103,20 @@ public:
   // Archive Actions" > "Import libraries".
   static int RunLinkWithImportLibrary(std::vector<std::string> const& args);
 
+  // The command name of the internal `cmake -E` step that writes a target's
+  // generated module-definition file (`exports.def`, for
+  // WINDOWS_EXPORT_ALL_SYMBOLS or more than one `.def` source):
+  // `cmake -E __reprobuild_create_def <def> <object-list> [--nm=<nm>]`.
+  // It is `cmake -E __create_def`, which Ninja runs as a pre-link step,
+  // except that it removes <def> first and so never keeps a file from an
+  // earlier build. Implemented in cmcmd.cxx beside `__create_def`.
+  // See spec/CMake-Reprobuild-Generator.md (reprobuild-pm), "Link And
+  // Archive Actions" > "Generated module-definition files".
+  static char const* CreateModuleDefinitionCommand()
+  {
+    return "__reprobuild_create_def";
+  }
+
 private:
   void WriteProviderMetadata();
   void WriteTryCompilePerConfigLocFiles();

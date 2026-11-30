@@ -286,11 +286,12 @@ if(_ReprobuildMsvcClang AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   find_program(_ReprobuildDriverLldLink NAMES lld-link)
   find_program(_ReprobuildDriverDlltool NAMES llvm-dlltool)
   find_program(_ReprobuildDriverLlvmLib NAMES llvm-lib)
+  find_program(_ReprobuildDriverLlvmNm NAMES llvm-nm)
   find_program(_ReprobuildDriverLlvmRc NAMES llvm-rc)
   find_program(_ReprobuildDriverMake NAMES make)
   if(_ReprobuildDriverLldLink AND _ReprobuildDriverDlltool AND
-     _ReprobuildDriverLlvmLib AND _ReprobuildDriverLlvmRc AND
-     _ReprobuildDriverMake)
+     _ReprobuildDriverLlvmLib AND _ReprobuildDriverLlvmNm AND
+     _ReprobuildDriverLlvmRc AND _ReprobuildDriverMake)
     add_test(NAME e2e_cmake_reprobuild_msvc_frontend_driver
       COMMAND ${CMAKE_CMAKE_COMMAND}
         -DTEST_CMAKE=${CMAKE_CMAKE_COMMAND}

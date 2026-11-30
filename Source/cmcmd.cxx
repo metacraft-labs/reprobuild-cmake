@@ -1191,10 +1191,24 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
     }
 
 #if !defined(CMAKE_BOOTSTRAP)
-    if (args[1] == "__create_def") {
+    // `__reprobuild_create_def` is `__create_def` for the Reprobuild
+    // generator's module-definition action (cmGlobalReprobuildGenerator.h):
+    // it removes the output first, so the file is always written from the
+    // current object list. `__create_def` keeps an existing file that is
+    // newer than every listed object, which is right for Ninja's pre-link
+    // step but would keep a stale file when a build drops a source.
+    bool const reprobuildCreateDef =
+      args[1] == cmGlobalReprobuildGenerator::CreateModuleDefinitionCommand();
+    if (args[1] == "__create_def" || reprobuildCreateDef) {
       if (args.size() < 4) {
-        std::cerr << "__create_def Usage: -E __create_def outfile.def "
-                     "objlistfile [--nm=nm-path]\n";
+        std::cerr << args[1] << " Usage: -E " << args[1]
+                  << " outfile.def objlistfile [--nm=nm-path]\n";
+        return 1;
+      }
+      if (reprobuildCreateDef && cmSystemTools::FileExists(args[2]) &&
+          !cmSystemTools::RemoveFile(args[2])) {
+        std::cerr << "could not remove the previous .def file: " << args[2]
+                  << '\n';
         return 1;
       }
       cmsys::ifstream fin(args[3].c_str(), std::ios::in | std::ios::binary);
