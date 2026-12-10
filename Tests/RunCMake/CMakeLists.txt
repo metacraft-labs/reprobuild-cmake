@@ -482,6 +482,18 @@ if(CMAKE_HOST_UNIX AND _ReprobuildPerArgumentNinja AND
       -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/custom-command-per-argument-config
       -P ${_ReprobuildGeneratorTestDir}/custom-command-per-argument-config.cmake)
 endif()
+# A try_compile() probe that `repro build` cannot build for a reason of the
+# build system's own fails the configure, naming the probe, instead of
+# being cached as a negative check.
+if(CMAKE_HOST_UNIX)
+  add_test(NAME e2e_cmake_reprobuild_trycompile_build_system_failure
+    COMMAND ${CMAKE_CMAKE_COMMAND}
+      -DTEST_CMAKE=${CMAKE_CMAKE_COMMAND}
+      -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+      -DTEST_REPROBUILD_REPRO=${_ReprobuildBin}${CMAKE_EXECUTABLE_SUFFIX}
+      -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/trycompile-build-system-failure
+      -P ${_ReprobuildGeneratorTestDir}/trycompile-build-system-failure.cmake)
+endif()
 # The HCR linkgraph action the generator writes runs with nothing but the
 # PATH it declares (ELF hosts: the evidence is read with nm and readelf).
 if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
