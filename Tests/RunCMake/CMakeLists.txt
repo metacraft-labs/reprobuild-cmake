@@ -468,6 +468,20 @@ if(CMAKE_HOST_UNIX)
       -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/wrapped-compiler-declared-path
       -P ${_ReprobuildGeneratorTestDir}/wrapped-compiler-declared-path.cmake)
 endif()
+# In a cross-config build, each custom-command argument that names an
+# executable target runs the artifact of the config that argument was
+# evaluated for, as Ninja Multi-Config (the reference) runs it.
+find_program(_ReprobuildPerArgumentNinja NAMES ninja ninja-build)
+find_program(_ReprobuildPerArgumentMake NAMES make gmake)
+if(CMAKE_HOST_UNIX AND _ReprobuildPerArgumentNinja AND
+   _ReprobuildPerArgumentMake)
+  add_test(NAME e2e_cmake_reprobuild_custom_command_per_argument_config
+    COMMAND ${CMAKE_CMAKE_COMMAND}
+      -DTEST_CMAKE=${CMAKE_CMAKE_COMMAND}
+      -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+      -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/custom-command-per-argument-config
+      -P ${_ReprobuildGeneratorTestDir}/custom-command-per-argument-config.cmake)
+endif()
 # The HCR linkgraph action the generator writes runs with nothing but the
 # PATH it declares (ELF hosts: the evidence is read with nm and readelf).
 if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
