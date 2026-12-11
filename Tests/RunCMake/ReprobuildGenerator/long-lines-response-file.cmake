@@ -14,7 +14,11 @@
 # started the compiler with the full line it had copied before, so the
 # declared input was never read; a CUDA or Swift link did the same. A Swift
 # compile, and the action that emits a Swift module on its own, wrote no
-# response file at all: the rule was never applied to their lines.
+# response file at all: the rule was never applied to their lines. A Swift
+# link's file was quoted by GCC's rules, which swiftc (swift-driver) does
+# not read by: it took the `'` of `"-I/in c'l"` as a quote and parted the
+# argument, dropped a line starting with `//`, and split at a no-break
+# space.
 #
 # Defect record: reprobuild-pm
 # issues/2026-11-20-reprobuild-cmake-long-lines-bypass-their-response-file.md
@@ -31,9 +35,15 @@
 #   clang     clang and clang++ (GNU frontend): C and CXX compiles, a link.
 #   clang-cl  clang-cl (MSVC frontend): C compiles, Windows quoting.
 #   ispc      ispc compiles, linked by a C compiler.
-#   swift     swiftc compiles, which import the probe header as a Clang
-#             module, a module emitted by an action of its own
-#             (Swift_SEPARATE_MODULE_EMISSION), and a link.
+#   swift     swiftc compiles, which import the probe header and modules in
+#             directories named with a no-break space and passed as a
+#             `//` argument, a module emitted by an action of its own
+#             (Swift_SEPARATE_MODULE_EMISSION), a link, and four
+#             compiles that keep their full line, each holding an
+#             argument swift-driver's reader cannot be given. TEST_SWIFTC
+#             must read its response file itself (swift-driver, not a
+#             wrapper that expands the file first); the case checks that
+#             before anything else.
 #   cuda      nvcc compiles (`--options-file <rsp>`), a compile whose
 #             line holds a double quote, which nvcc's options file cannot
 #             give it and which keeps its full line, and a CUDA link, which
@@ -127,7 +137,7 @@ function(configure_and_read)
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "configure failed: ${out}\n${err}")
   endif()
-  file(STRINGS "${binary}/reprobuild.nim" lines REGEX "buildAction\\(\"(compile|emit-module|link)-")
+  file(STRINGS "${binary}/reprobuild.nim" lines ENCODING UTF-8 REGEX "buildAction\\(\"(compile|emit-module|link)-")
   set(ids)
   foreach(line IN LISTS lines)
     if(line MATCHES "buildAction\\(\"([^\"]+)\", inlineExecCall\\(@(\\[.*\\])(, cwd = \"[^\"]*\")?\\), deps = @\\[[^]]*\\], inputs = @(\\[[^]]*\\]), outputs = ")
@@ -205,17 +215,34 @@ function(expect_no_response_file id)
 endfunction()
 
 # Runs action `id` in the build directory. A tool-profile call's arguments
-# are given to `program`.
+# are given to `program`. Each argument is passed as the provider holds it,
+# an empty one too, which an unquoted list expansion would drop: the call is
+# evaluated with each argument written as a bracket argument.
 function(run_action id)
   cmake_parse_arguments(PARSE_ARGV 1 run "" "PROGRAM;CREATES" "PATH")
   get_property(argv GLOBAL PROPERTY argv_${id})
   get_property(kind GLOBAL PROPERTY kind_${id})
   if(kind STREQUAL "tool")
-    set(argv "${run_PROGRAM}" ${argv})
+    set(argv "${run_PROGRAM}" "${argv}")
   endif()
   string(JOIN ":" path ${run_PATH})
-  execute_process(COMMAND ${tool_env} "PATH=${path}" ${argv} WORKING_DIRECTORY "${binary}"
-    RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  set(path_arg "PATH=${path}")
+  set(call "execute_process(COMMAND")
+  foreach(arg IN LISTS tool_env path_arg argv)
+    # The closing bracket must not occur in the argument, nor start in its
+    # end (`x]=`).
+    set(eq "=")
+    string(FIND "${arg}]" "]${eq}]" close_at)
+    while(NOT close_at EQUAL -1)
+      string(APPEND eq "=")
+      string(FIND "${arg}]" "]${eq}]" close_at)
+    endwhile()
+    # A bracket argument drops a newline that opens it, so it opens with one.
+    string(APPEND call " [${eq}[\n${arg}]${eq}]")
+  endforeach()
+  cmake_language(EVAL CODE "${call}
+    WORKING_DIRECTORY \"\${binary}\"
+    RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)")
   if(NOT result EQUAL 0 OR (run_CREATES AND NOT EXISTS "${binary}/${run_CREATES}"))
     set(rsp_text "")
     if(EXISTS "${binary}/CMakeFiles/reprobuild/rsp/${id}.rsp")
@@ -451,38 +478,139 @@ elseif(TEST_TOOLCHAIN STREQUAL "swift")
   find_program(test_basename NAMES basename REQUIRED)
   get_filename_component(coreutils_dir "${test_basename}" DIRECTORY)
   set(run_path "${swift_dir}" "${coreutils_dir}")
-  # The probe header is a Clang module the Swift units import, found in the
-  # probe directory: a response file that loses the directory's name fails
-  # the compile ("no such module").
+  # The files are checked by running swiftc on them, so swiftc must read its
+  # response file itself, as swift-driver does. A wrapper that expands the
+  # file first would hide the reader under test: Nix's wrapper of swiftc 5.10
+  # expands it by GCC's rules. swift-driver takes `'` as a quote, so it reads
+  # `"pro'be.swift"` as probe.swift; GCC's rules read pro'be.swift.
+  set(reader_dir "${TEST_BINARY_ROOT}/reader")
+  file(MAKE_DIRECTORY "${reader_dir}")
+  file(WRITE "${reader_dir}/probe.swift" "")
+  file(WRITE "${reader_dir}/reader.rsp" "-parse\n\"pro'be.swift\"\n")
+  string(JOIN ":" path ${run_path})
+  execute_process(COMMAND ${tool_env} "PATH=${path}" "${TEST_SWIFTC}" @reader.rsp
+    WORKING_DIRECTORY "${reader_dir}"
+    RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "${TEST_SWIFTC} does not read its response file by swift-driver's rules, so running it cannot check the files this test writes for it. Give TEST_SWIFTC a swiftc that does (one that is swift-driver, not a wrapper that expands the file first):\n${out}\n${err}")
+  endif()
+  # The units import Clang modules, each found only in its directory: a
+  # response file that loses the directory's name fails the compile ("no
+  # such module"). swift-driver reads its file by rules of its own: it reads
+  # a line that starts with `//` as a comment, takes `'` as a quote, and
+  # takes any Unicode whitespace, such as a no-break space (U+00A0), as a
+  # separator. `app` names the probe directory, a directory named with a
+  # no-break space, and one passed as an argument of its own that starts
+  # with `//`.
+  string(ASCII 194 160 nbsp)
+  string(ASCII 10 lf)
+  string(ASCII 13 cr)
+  # U+0600, ARABIC NUMBER SIGN: a Prepend character, which a backslash
+  # after it joins as one grapheme cluster.
+  string(ASCII 216 128 prepend)
+  function(write_module dir name)
+    file(MAKE_DIRECTORY "${dir}")
+    string(TOUPPER "${name}" upper)
+    file(WRITE "${dir}/${name}.h" "#define ${upper}_VALUE 7\n")
+    file(WRITE "${dir}/module.modulemap"
+      "module ${name} {\n  header \"${name}.h\"\n  export *\n}\n")
+  endfunction()
   file(WRITE "${probe_dir}/module.modulemap"
     "module Probe {\n  header \"probe.h\"\n  export *\n}\n")
-  file(WRITE "${source}/main.swift" "import Probe\nprint(PROBE_VALUE)\n")
+  write_module("${source}/nb${nbsp}sp" Blank)
+  write_module("${source}/slash" Slash)
+  write_module("${source}/plain" Plain)
+  write_module("${source}/nl${lf}x" Newline)
+  write_module("${source}/cr${cr}" Carriage)
+  write_module("${source}/pre${prepend} x" Prepend)
+  file(WRITE "${source}/main.swift" "import Probe
+import Blank
+import Slash
+print(PROBE_VALUE + BLANK_VALUE + SLASH_VALUE)
+")
   file(WRITE "${source}/mod.swift"
     "import Probe\npublic func probeValue() -> Int32 { return PROBE_VALUE }\n")
+  foreach(module IN ITEMS Plain Newline Carriage Prepend)
+    string(TOUPPER "${module}" upper)
+    file(WRITE "${source}/${module}.swift"
+      "import ${module}\npublic func value() -> Int32 { return ${upper}_VALUE }\n")
+  endforeach()
   # `mod` emits its module by an action of its own, whose line is the
-  # compile's with `-emit-module`.
+  # compile's with `-emit-module`. Each `keeps_*` compile holds one argument
+  # no response file gives swift-driver as its command line does, and keeps
+  # its full line: an empty argument (`-Xcc ""`: the reader drops it, and
+  # `-Xcc` takes the `-I` after it, whose directory then reads as an input),
+  # a directory whose name holds a line feed or ends in a carriage return
+  # (which ends a line with the line feed after it), and one whose name has
+  # a space after U+0600 (whose cluster takes the backslash before the
+  # space). The project builds those names itself, so that its text is
+  # ASCII.
   write_project(Swift "${include_body}
+string(ASCII 194 160 nbsp)
+string(ASCII 10 lf)
+string(ASCII 13 cr)
+string(ASCII 216 128 prepend)
+set(blank_dir \"\${CMAKE_SOURCE_DIR}/nb\${nbsp}sp\")
 add_executable(app main.swift)
-target_include_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\")
-target_link_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\")
+target_include_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\" \"\${blank_dir}\")
+target_compile_options(app PRIVATE \"SHELL:-I \\\"/\${CMAKE_SOURCE_DIR}/slash\\\"\")
+target_link_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\" \"\${blank_dir}\")
 add_library(mod STATIC mod.swift)
 set_target_properties(mod PROPERTIES Swift_SEPARATE_MODULE_EMISSION ON)
 target_include_directories(mod PRIVATE \${long_dirs} \"\${probe_dir}\")
+add_library(keeps_empty STATIC Plain.swift)
+target_include_directories(keeps_empty PRIVATE \${long_dirs})
+target_compile_options(keeps_empty PRIVATE \"SHELL:-Xcc \\\"\\\" -I \\\"\${CMAKE_SOURCE_DIR}/plain\\\"\")
+add_library(keeps_newline STATIC Newline.swift)
+target_include_directories(keeps_newline PRIVATE \${long_dirs} \"\${CMAKE_SOURCE_DIR}/nl\${lf}x\")
+add_library(keeps_carriage STATIC Carriage.swift)
+target_include_directories(keeps_carriage PRIVATE \${long_dirs} \"\${CMAKE_SOURCE_DIR}/cr\${cr}\")
+add_library(keeps_prepend STATIC Prepend.swift)
+target_include_directories(keeps_prepend PRIVATE \${long_dirs} \"\${CMAKE_SOURCE_DIR}/pre\${prepend} x\")
 ")
   configure_and_read(
     "-DCMAKE_Swift_COMPILER=${TEST_SWIFTC}" -DCMAKE_Swift_COMPILER_FORCED=TRUE
     -DCMAKE_Swift_COMPILER_ID=Apple -DCMAKE_Swift_COMPILER_VERSION=5.10)
+  # Asserts that the response file of action `id` holds each of the texts
+  # given after it.
+  function(expect_rsp_text id)
+    file(READ "${binary}/CMakeFiles/reprobuild/rsp/${id}.rsp" rsp_text)
+    foreach(text IN LISTS ARGN)
+      string(FIND "${rsp_text}" "${text}" at)
+      if(at EQUAL -1)
+        message(FATAL_ERROR "${id}'s response file is not written by swift-driver's rules: it does not hold\n  ${text}\n${rsp_text}")
+      endif()
+    endforeach()
+  endfunction()
+  # Each argument is on a line of its own, with a backslash before each
+  # character the reader would take as whitespace, a quote or an escape,
+  # and before the first `/` of a leading `//`.
+  set(probe_text [[in\ c\'l\ \"d\"\ sp]])
+  set(blank_text "nb\\${nbsp}sp")
+  # `/${source}` starts with `//`.
+  set(slash_text "\n-I\n\\/${source}/slash\n")
   # The compiles and the module emission run through the Swift tool
-  # profile, which starts swiftc with the arguments: `@<rsp>`.
+  # profile, which starts swiftc with the arguments: `@<rsp>`. Each runs
+  # first, as a file swiftc reads wrongly fails it.
   expect_response_file(compile-app-Swift "" "@")
   run_action(compile-app-Swift PROGRAM "${TEST_SWIFTC}" PATH ${run_path})
+  expect_rsp_text(compile-app-Swift "${probe_text}" "${blank_text}" "${slash_text}")
   expect_response_file(link-app "${TEST_SWIFTC}" "@")
   run_action(link-app PATH ${run_path} CREATES app)
+  # The link line holds the compile's options too, the `//` argument with
+  # them.
+  expect_rsp_text(link-app "${probe_text}" "${blank_text}" "${slash_text}")
   expect_response_file(emit-module-mod "" "@")
   run_action(emit-module-mod PROGRAM "${TEST_SWIFTC}" PATH ${run_path}
     CREATES mod.swiftmodule)
+  expect_rsp_text(emit-module-mod "${probe_text}")
   expect_response_file(compile-mod-Swift "" "@")
   run_action(compile-mod-Swift PROGRAM "${TEST_SWIFTC}" PATH ${run_path})
+  expect_rsp_text(compile-mod-Swift "${probe_text}")
+  foreach(keeps IN ITEMS empty newline carriage prepend)
+    expect_no_response_file(compile-keeps_${keeps}-Swift)
+    run_action(compile-keeps_${keeps}-Swift PROGRAM "${TEST_SWIFTC}" PATH ${run_path})
+  endforeach()
 
 elseif(TEST_TOOLCHAIN STREQUAL "cuda")
   require(TEST_NVCC)

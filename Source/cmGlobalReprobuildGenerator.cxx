@@ -526,6 +526,73 @@ std::string ReprobuildRspQuoteIspc(std::string const& value)
   return out;
 }
 
+// The length in bytes of the character at `pos` in `value` when it is one
+// swift-driver takes as whitespace, and 0 otherwise. Its reader takes any
+// character with Unicode's White_Space property: the ASCII tab, line feed,
+// vertical tab, form feed, carriage return and space, and U+0085, U+00A0,
+// U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000,
+// read here in UTF-8.
+std::size_t ReprobuildSwiftDriverWhitespaceLength(std::string const& value,
+                                                  std::size_t pos)
+{
+  auto byte = [&value](std::size_t i) -> unsigned char {
+    return i < value.size() ? static_cast<unsigned char>(value[i]) : 0;
+  };
+  unsigned char const b0 = byte(pos);
+  if (b0 == ' ' || (b0 >= '\t' && b0 <= '\r')) {
+    return 1;
+  }
+  unsigned char const b1 = byte(pos + 1);
+  if (b0 == 0xC2 && (b1 == 0x85 || b1 == 0xA0)) {
+    return 2;
+  }
+  unsigned char const b2 = byte(pos + 2);
+  bool const generalPunctuation = b0 == 0xE2 &&
+    ((b1 == 0x80 &&
+      ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 ||
+       b2 == 0xAF)) ||
+     (b1 == 0x81 && b2 == 0x9F));
+  if (generalPunctuation || (b0 == 0xE1 && b1 == 0x9A && b2 == 0x80) ||
+      (b0 == 0xE3 && b1 == 0x80 && b2 == 0x80)) {
+    return 3;
+  }
+  return 0;
+}
+
+// The length in bytes of the character at `pos` in `value` that a response
+// file read by swift-driver writes after a backslash, and 0 for one written
+// as it is: whitespace, `"`, `'`, `\`, and the first `/` of an argument that
+// starts with `//`. See ReprobuildRspQuoting::SwiftDriver.
+std::size_t ReprobuildSwiftDriverEscapedLength(std::string const& value,
+                                               std::size_t pos)
+{
+  char const ch = value[pos];
+  if (ch == '"' || ch == '\'' || ch == '\\' ||
+      (pos == 0 && cmHasLiteralPrefix(value, "//"))) {
+    return 1;
+  }
+  return ReprobuildSwiftDriverWhitespaceLength(value, pos);
+}
+
+// Writes one response-file argument for swift-driver: each character it
+// would take as whitespace, a quote, an escape or the start of a comment
+// follows a backslash. The argument is the whole of its line.
+std::string ReprobuildRspQuoteSwiftDriver(std::string const& value)
+{
+  std::string out;
+  out.reserve(value.size() + 8);
+  for (std::size_t pos = 0; pos < value.size();) {
+    std::size_t const escaped = ReprobuildSwiftDriverEscapedLength(value, pos);
+    std::size_t const length = escaped != 0 ? escaped : 1;
+    if (escaped != 0) {
+      out.push_back('\\');
+    }
+    out.append(value, pos, length);
+    pos += length;
+  }
+  return out;
+}
+
 // The headers ispc writes beside the `-h` header when it compiles for more
 // than one target: one per ISA, named by inserting `_<isa>` before the last
 // extension of the header's file name, as it names the per-target objects
@@ -561,8 +628,8 @@ std::vector<std::string> ReprobuildISPCPerTargetHeaders(
 enum class ReprobuildRspQuoting
 {
   // GCC's reader (libiberty's expandargv), which Clang's GNU-frontend
-  // driver and swiftc share: `"` and `'` quote and a backslash escapes the
-  // next character.
+  // driver shares: `"` and `'` quote and a backslash escapes the next
+  // character.
   Gnu,
   // nvcc's `--options-file` (measured, nvcc 12.9). Its reader splits the
   // file at whitespace outside double quotes and takes a backslash as an
@@ -590,16 +657,48 @@ enum class ReprobuildRspQuoting
   WindowsDriver,
   // ispc: see ReprobuildRspQuoteIspc.
   Ispc,
+  // swiftc, which is swift-driver, outside Windows (`tokenizeResponseFile`
+  // in its Driver.swift). It splits the file into lines at LF and CR LF,
+  // drops a line that starts with `//`, and splits a line into arguments at
+  // whitespace. `"` and `'` each open and close a quoted run, a backslash
+  // escapes the next character, inside a run too, and an empty argument is
+  // dropped. It reads Unicode grapheme clusters, not bytes: whitespace is a
+  // cluster that starts with a White_Space character, and a backslash or a
+  // quote counts only as a cluster of its own. GCC's spelling of the
+  // argument `a'b c` (`"a'b c"`) reaches swiftc as `ab` and `c`. Each
+  // argument is written on a line of its own with a backslash before each
+  // character the reader would take as special
+  // (ReprobuildRspQuoteSwiftDriver). No spelling gives it an empty argument
+  // or one holding LF or CR (a CR before the LF that ends its line makes a
+  // CR LF line end), and a backslash after a character outside ASCII may
+  // join that character's cluster (one with the Prepend property, such as
+  // U+0600, takes it) and escape nothing, so a line holding such an
+  // argument keeps its full length (ReprobuildRspCanCarry).
+  SwiftDriver,
 };
 
 // True when a response file read by `quoting`'s rules can give its program
-// `arg` exactly as the command line does. Only nvcc's reader has arguments
-// it cannot be given (see ReprobuildRspQuoting::Nvcc).
+// `arg` exactly as the command line does. nvcc's and swift-driver's readers
+// have arguments they cannot be given (see ReprobuildRspQuoting).
 bool ReprobuildRspCanCarry(ReprobuildRspQuoting quoting,
                            std::string const& arg)
 {
-  return quoting != ReprobuildRspQuoting::Nvcc ||
-    arg.find('"') == std::string::npos;
+  if (quoting == ReprobuildRspQuoting::Nvcc) {
+    return arg.find('"') == std::string::npos;
+  }
+  if (quoting != ReprobuildRspQuoting::SwiftDriver) {
+    return true;
+  }
+  if (arg.empty() || arg.find_first_of("\r\n") != std::string::npos) {
+    return false;
+  }
+  for (std::size_t pos = 1; pos < arg.size(); ++pos) {
+    if (static_cast<unsigned char>(arg[pos - 1]) >= 0x80 &&
+        ReprobuildSwiftDriverEscapedLength(arg, pos) != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool ReprobuildWriteResponseFile(std::string const& path,
@@ -629,6 +728,9 @@ bool ReprobuildWriteResponseFile(std::string const& path,
         break;
       case ReprobuildRspQuoting::Ispc:
         out << ReprobuildRspQuoteIspc(arg);
+        break;
+      case ReprobuildRspQuoting::SwiftDriver:
+        out << ReprobuildRspQuoteSwiftDriver(arg);
         break;
     }
     if (!singleLine) {
@@ -1524,12 +1626,30 @@ ReprobuildResponseFileReader ReprobuildResponseFileReaderFromFlag(
   return reader;
 }
 
+// The rules swiftc reads a response file by on this host: swift-driver's own
+// (ReprobuildRspQuoting::SwiftDriver), except on Windows, where swift-driver
+// reads each line by the Windows command-line rules and drops an empty
+// argument. No quoting here is written for that reader, so on a Windows host
+// a Swift compile keeps its full line (ReprobuildCompileResponseFileReader)
+// and a Swift link's file keeps GCC's rules, as before.
+ReprobuildRspQuoting ReprobuildSwiftcRspQuoting()
+{
+#ifdef _WIN32
+  return ReprobuildRspQuoting::Gnu;
+#else
+  return ReprobuildRspQuoting::SwiftDriver;
+#endif
+}
+
 // The rules a compiler driver for `lang` reads a response file by.
 ReprobuildRspQuoting ReprobuildCompilerRspQuoting(cmMakefile const* mf,
                                                   std::string const& lang)
 {
   if (lang == "ISPC") {
     return ReprobuildRspQuoting::Ispc;
+  }
+  if (lang == "Swift") {
+    return ReprobuildSwiftcRspQuoting();
   }
   if (mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_COMPILER_ID")) ==
       "NVIDIA") {
@@ -1544,12 +1664,19 @@ ReprobuildRspQuoting ReprobuildCompilerRspQuoting(cmMakefile const* mf,
 // `--options-file `, NVIDIA.cmake), `@` when that is empty, except a CUDA
 // compiler, which reads none unless its module names the flag (Clang's does
 // not), and RC, which reads none. As cmNinjaTargetGenerator's compile rule.
+// A Swift compile on a Windows host keeps its full line: see
+// ReprobuildSwiftcRspQuoting.
 ReprobuildResponseFileReader ReprobuildCompileResponseFileReader(
   cmMakefile const* mf, std::string const& lang)
 {
   if (lang == "RC") {
     return {};
   }
+#ifdef _WIN32
+  if (lang == "Swift") {
+    return {};
+  }
+#endif
   std::string flag =
     mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_RESPONSE_FILE_FLAG"));
   if (flag.empty() && lang != "CUDA") {
@@ -1602,7 +1729,8 @@ bool ReprobuildRspFlagForwardsToLinker(cmMakefile const* mf,
 // the compile and the device link). As cmNinjaNormalTargetGenerator. When
 // the language's driver has the MSVC frontend the program is an MSVC tool
 // (link.exe, lld-link, lib.exe, llvm-lib: `msvcTool`) or that driver; each
-// reads by the Windows rules.
+// reads by the Windows rules. A Swift link runs swiftc
+// (ReprobuildSwiftcRspQuoting).
 ReprobuildResponseFileReader ReprobuildLinkResponseFileReader(
   cmMakefile const* mf, std::string const& lang, cmStateEnums::TargetType type,
   bool msvcTool)
@@ -1631,6 +1759,8 @@ ReprobuildResponseFileReader ReprobuildLinkResponseFileReader(
     quoting = ReprobuildRspQuoting::Windows;
   } else if (ReprobuildDriverHasMsvcFrontend(mf, lang)) {
     quoting = ReprobuildRspQuoting::WindowsDriver;
+  } else if (lang == "Swift") {
+    quoting = ReprobuildSwiftcRspQuoting();
   }
   return ReprobuildResponseFileReaderFromFlag(flag ? *flag : std::string("@"),
                                               quoting);
@@ -2564,9 +2694,10 @@ bool ReprobuildMoveLineToResponseFile(
 // characters) goes to a response file when the compiler reads one, and the
 // process is started with it (`@<rsp>`, nvcc's `--options-file <rsp>`). A
 // compiler that reads none, or whose reader cannot be given one of the
-// arguments as its command line gives it (nvcc: an argument holding `"`),
-// keeps its full line and declares no response file. Returns false when the
-// file cannot be written.
+// arguments as its command line gives it (nvcc: an argument holding `"`;
+// swiftc: an empty one, see ReprobuildRspQuoting::SwiftDriver), keeps its
+// full line and declares no response file. Returns false when the file
+// cannot be written.
 bool ReprobuildPassLongCompileLineInResponseFile(ReprobuildAction& action,
                                                  cmMakefile const* mf,
                                                  std::string const& lang,
