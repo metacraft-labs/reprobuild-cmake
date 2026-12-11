@@ -1035,8 +1035,18 @@ char const* const ReprobuildBinUtilVars[] = {
 
 // The whole declared `PATH` for this project's actions, or the empty
 // string when the project opted back into inheritance.
+//
+// The compilers are those of EVERY ENABLED LANGUAGE (`enabledLanguages`,
+// as `GetEnabledLanguages` reports them), not only of the languages some
+// target compiles or links. A project that enables a language can run its
+// compiler without compiling a source of it in a target -- from a custom
+// command, or through a tool that finds the compiler by name -- and the
+// declaration is the only `PATH` such an action has. Deriving it from the
+// languages the targets use left `project(p C CXX)` with C sources alone
+// without the C++ compiler's directory, or what its wrapper runs, so a
+// custom command running it failed with exit status 127.
 std::string ReprobuildDeclaredActionPath(
-  cmMakefile* mf, std::set<std::string> const& usedLanguages,
+  cmMakefile* mf, std::vector<std::string> const& enabledLanguages,
   std::string const& wrapperDir, std::string const& cmakeCommand)
 {
   if (mf->IsOn(ReprobuildInheritPathVar)) {
@@ -1057,7 +1067,7 @@ std::string ReprobuildDeclaredActionPath(
   } else {
     std::vector<std::string> programs;
     ReprobuildAddPathDir(dirs, wrapperDir);
-    for (std::string const& lang : usedLanguages) {
+    for (std::string const& lang : enabledLanguages) {
       ReprobuildAddProgramDir(dirs, programs, mf,
                               ReprobuildCompilerVar(lang));
       ReprobuildAddProgramDir(dirs, programs, mf,
@@ -7080,8 +7090,13 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
   // scratch directory, the declared `PATH` is keyed by value, and a probe's
   // actions are all inline-exec with absolute tool paths, so nothing in them
   // finds a program there (it holds only tool profiles).
+  //
+  // Every ENABLED language's compiler, not `usedLanguages`: a custom
+  // command can run the compiler of a language no target compiles.
+  std::vector<std::string> enabledLanguages;
+  this->GetEnabledLanguages(enabledLanguages);
   std::string const declaredActionPath = ReprobuildDeclaredActionPath(
-    rootMf, usedLanguages, relocatableProbe ? std::string() : wrapperDir,
+    rootMf, enabledLanguages, relocatableProbe ? std::string() : wrapperDir,
     cmSystemTools::GetCMakeCommand());
 
   std::set<std::string> allCleanFiles;
