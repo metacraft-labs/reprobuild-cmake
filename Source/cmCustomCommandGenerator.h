@@ -4,7 +4,6 @@
 
 #include "cmConfigure.h" // IWYU pragma: keep
 
-#include <cstddef>
 #include <functional>
 #include <set>
 #include <string>
@@ -17,10 +16,31 @@
 #include "cmListFileCache.h"
 
 class cmCustomCommand;
+class cmGeneratorTarget;
 class cmLocalGenerator;
 
 class cmCustomCommandGenerator
 {
+public:
+  // The part of one evaluated argument of a command line that a generator
+  // expression naming targets evaluated to: bytes [Begin, End) of the
+  // argument, the config the expression was evaluated for, and the targets
+  // it named (cmCompiledGeneratorExpression::GetTargets).  When the
+  // command config and the output config differ, a command can name one
+  // target for each of them, say `$<TARGET_FILE:gen>` (output config) and
+  // `$<COMMAND_CONFIG:$<TARGET_FILE:gen>>` (command config), and both may
+  // evaluate to the same string.  These ranges tell a generator that
+  // rewrites a target's location per config which config each occurrence
+  // was evaluated for.
+  struct TargetRange
+  {
+    std::string::size_type Begin;
+    std::string::size_type End;
+    std::string Config;
+    std::vector<cmGeneratorTarget const*> Targets;
+  };
+
+private:
   std::string GetInternalDepfileName(std::string const&,
                                      std::string const&) const;
 
@@ -32,6 +52,8 @@ class cmCustomCommandGenerator
   bool OldStyle;
   bool MakeVars;
   cmCustomCommandLines CommandLines;
+  // For each command line, the TargetRange list of each of its arguments.
+  std::vector<std::vector<std::vector<TargetRange>>> ArgumentTargetRanges;
   std::vector<std::vector<std::string>> EmulatorsWithArguments;
   std::vector<std::string> Outputs;
   std::vector<std::string> Byproducts;
@@ -67,10 +89,14 @@ public:
   // Joining GetCommand(c) and AppendArguments(c) quotes exactly these
   // strings, so a generator that launches a command directly instead of
   // through a shell can use this and run what the shell would have run.
-  // `commandIndex`, when given, receives the index of the command's own
-  // argv[0], which follows the emulator.
-  std::vector<std::string> GetArgv(unsigned int c,
-                                   std::size_t* commandIndex = nullptr) const;
+  // `targetRanges`, when given, receives the TargetRange list of each
+  // returned string: none for the emulator and its arguments, one that
+  // covers argv[0] when it is the plain name of an executable target
+  // resolved to its location for the command config, and for every other
+  // argument the ranges recorded while evaluating it.
+  std::vector<std::string> GetArgv(
+    unsigned int c,
+    std::vector<std::vector<TargetRange>>* targetRanges = nullptr) const;
   // One argument of a command line written as AppendArguments writes it.
   std::string EscapeArgument(std::string const& arg) const;
   cm::optional<std::string> GetComment() const;

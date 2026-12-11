@@ -2200,9 +2200,11 @@ std::string ReprobuildCustomDepfilePath(std::string const& binaryDir,
 }
 
 // Rewrites the argv of one command of a custom command in place; the second
-// argument is the index of the command's own argv[0] (after any emulator).
-using ReprobuildArgvRewrite =
-  std::function<void(std::vector<std::string>&, std::size_t)>;
+// argument holds the TargetRange list of each argv entry, as
+// `cmCustomCommandGenerator::GetArgv` returns them with the argv.
+using ReprobuildArgvRewrite = std::function<void(
+  std::vector<std::string>&,
+  std::vector<std::vector<cmCustomCommandGenerator::TargetRange>> const&)>;
 
 // One argument of a custom command as a wrapper script writes it. The
 // wrapper is a `#!/bin/sh` script the engine runs directly, so the argument
@@ -2266,10 +2268,11 @@ std::vector<std::string> ReprobuildCustomCommandLines(
       commandLine += ReprobuildShellSingleQuote(workingDirectory);
       commandLine += " && ";
     }
-    std::size_t commandIndex = 0;
-    std::vector<std::string> argv = ccg.GetArgv(i, &commandIndex);
+    std::vector<std::vector<cmCustomCommandGenerator::TargetRange>>
+      targetRanges;
+    std::vector<std::string> argv = ccg.GetArgv(i, &targetRanges);
     if (rewrite) {
-      rewrite(argv, commandIndex);
+      rewrite(argv, targetRanges);
     }
     commandLine += ReprobuildShellSingleQuote(argv.front());
     for (std::size_t j = 1; j < argv.size(); ++j) {
@@ -2327,15 +2330,19 @@ bool ReprobuildOldStyleArgumentIsLiteral(std::string const& arg, bool first)
 // Non-VERBATIM arguments are written with only spaces escaped, and are
 // inlined only when each is literal (see
 // ReprobuildOldStyleArgumentIsLiteral).
+//
+// `targetRanges` receives the TargetRange list of each argv entry, for the
+// caller's ReprobuildArgvRewrite.
 std::vector<std::string> ReprobuildCustomCommandArgv(
   cmCustomCommandGenerator const& ccg, unsigned int c,
-  std::size_t& commandIndex)
+  std::vector<std::vector<cmCustomCommandGenerator::TargetRange>>&
+    targetRanges)
 {
   if (c >= ccg.GetNumberOfCommands() || ccg.GetCommand(c).empty()) {
     return {};
   }
   cmCustomCommand const& cc = ccg.GetCC();
-  std::vector<std::string> argv = ccg.GetArgv(c, &commandIndex);
+  std::vector<std::string> argv = ccg.GetArgv(c, &targetRanges);
   for (std::size_t j = 0; j < argv.size(); ++j) {
     std::string const& arg = argv[j];
     if (cmOutputConverter::IsShellOperator(arg)) {
@@ -2349,33 +2356,83 @@ std::vector<std::string> ReprobuildCustomCommandArgv(
   return argv;
 }
 
-// Replaces every occurrence of the path `from` in `text` with `to`, where
-// the occurrence is a whole path: the characters on either side of it are
-// not ones a path component can continue with. A plain substring replace
-// would also rewrite `<dir>/gen` inside `<dir>/generated.c` or
-// `<dir>/gen/out.txt`.
-void ReprobuildReplacePath(std::string& text, std::string const& from,
-                           std::string const& to)
+// The position of every occurrence of the path `path` in `text` that is a
+// whole path: the characters on either side of it are not ones a path
+// component can continue with. A plain substring match would also find
+// `<dir>/gen` inside `<dir>/generated.c` or `<dir>/gen/out.txt`.
+std::vector<std::string::size_type> ReprobuildWholePathPositions(
+  std::string const& text, std::string const& path)
 {
-  if (from.empty()) {
-    return;
+  std::vector<std::string::size_type> positions;
+  if (path.empty()) {
+    return positions;
   }
   auto continuesPath = [](char ch) {
     return std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' ||
       ch == '_' || ch == '-' || ch == '+' || ch == '~' || ch == '/';
   };
   std::string::size_type pos = 0;
-  while ((pos = text.find(from, pos)) != std::string::npos) {
-    std::string::size_type const after = pos + from.size();
+  while ((pos = text.find(path, pos)) != std::string::npos) {
+    std::string::size_type const after = pos + path.size();
     bool const boundaryBefore = pos == 0 || !continuesPath(text[pos - 1]);
     bool const boundaryAfter =
       after == text.size() || !continuesPath(text[after]);
     if (boundaryBefore && boundaryAfter) {
-      text.replace(pos, from.size(), to);
-      pos += to.size();
-    } else {
-      pos = after;
+      positions.push_back(pos);
     }
+    pos = after;
+  }
+  return positions;
+}
+
+// Rewrites, in one argv entry `arg` of a custom command in a multi-config
+// tree, each location of a non-imported executable that a generator
+// expression evaluated to (`ranges`, see
+// cmCustomCommandGenerator::TargetRange) to the artifact this generator
+// links for the config that expression was evaluated for, which is under
+// `<config>/`. CMake resolves such a location without a config directory,
+// so both configs' locations are the same string and only the range an
+// occurrence lies in tells which config it is for. Only whole paths that
+// lie in a range of their target are rewritten; where ranges overlap, the
+// first one that covers an occurrence decides its config.
+void ReprobuildRewriteTargetLocations(
+  std::string& arg,
+  std::vector<cmCustomCommandGenerator::TargetRange> const& ranges,
+  std::string const& binaryDir)
+{
+  // The replacement of each occurrence to rewrite, by its position.
+  std::map<std::string::size_type,
+           std::pair<std::string::size_type, std::string>>
+    replacements;
+  for (cmCustomCommandGenerator::TargetRange const& range : ranges) {
+    for (cmGeneratorTarget const* target : range.Targets) {
+      if (!target || target->GetType() != cmStateEnums::EXECUTABLE ||
+          target->IsImported()) {
+        continue;
+      }
+      std::string const oldPath = target->GetFullPath(range.Config);
+      std::string const newPath = cmStrCat(
+        binaryDir, "/",
+        ReprobuildConfigFullPath(binaryDir, oldPath, range.Config, true));
+      if (oldPath == newPath) {
+        continue;
+      }
+      for (std::string::size_type const pos :
+           ReprobuildWholePathPositions(arg, oldPath)) {
+        if (pos >= range.Begin && pos + oldPath.size() <= range.End) {
+          replacements.emplace(pos, std::make_pair(oldPath.size(), newPath));
+        }
+      }
+    }
+  }
+  // From the last occurrence back, so the positions before it still hold.
+  std::string::size_type limit = arg.size();
+  for (auto it = replacements.rbegin(); it != replacements.rend(); ++it) {
+    if (it->first + it->second.first > limit) {
+      continue;
+    }
+    arg.replace(it->first, it->second.first, it->second.second);
+    limit = it->first;
   }
 }
 
@@ -3876,69 +3933,34 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
     for (auto const& lg : this->LocalGenerators) {
       // CMake resolves an executable target to its location without a
       // config directory, while this generator links each config's
-      // artifact into `<config>/`. `commandConfigArgvRewrite(ccg)` rewrites
-      // each non-imported executable an argv names to the artifact of the
-      // config it is evaluated for, for both the wrapper's command lines and
-      // an inlined argv, so the two run the same executable:
-      //
-      // - argv[0] for the command config when CMake recorded a
-      //   command-config use of that target, as it does for a bare target
-      //   name or `$<TARGET_FILE:...>` there (it evaluates the command
-      //   itself for the command config); else for the output config
-      //   (`$<OUTPUT_CONFIG:$<TARGET_FILE:...>>`).
-      // - any other argument for the output config when CMake recorded an
-      //   output-config use, as it does for `$<TARGET_FILE:...>` in an
-      //   argument; else for the command config
-      //   (`$<COMMAND_CONFIG:$<TARGET_FILE:...>>`).
-      //
-      // The uses are recorded per custom command, not per argument, and
-      // both configs' unprefixed paths are the same string, so a command
-      // that names one target for both configs in the same position (two
-      // arguments, or argv[0] and an argument against these defaults) gets
-      // the default for that position.
-      auto commandConfigArgvRewrite =
-        [&](cmCustomCommandGenerator const& ccg) -> ReprobuildArgvRewrite {
-        if (!multiConfig) {
-          return {};
-        }
-        struct ExecutableUses
-        {
-          bool Command = false;
-          bool Output = false;
-        };
-        std::map<cmGeneratorTarget*, ExecutableUses> uses;
-        for (auto const& utility : ccg.GetUtilities()) {
-          cmGeneratorTarget* utilityTarget =
-            lg->FindGeneratorTargetToUse(utility.Value.first);
-          if (!utilityTarget ||
-              utilityTarget->GetType() != cmStateEnums::EXECUTABLE ||
-              utilityTarget->IsImported()) {
-            continue;
-          }
-          ExecutableUses& use = uses[utilityTarget];
-          (utility.Value.second ? use.Command : use.Output) = true;
-        }
-        if (uses.empty()) {
-          return {};
-        }
-        return [uses, &binaryDir, commandConfig, config](
-                 std::vector<std::string>& argv, std::size_t commandIndex) {
-          for (std::size_t j = 0; j < argv.size(); ++j) {
-            for (auto const& entry : uses) {
-              std::string const& depConfig = j == commandIndex
-                ? (entry.second.Command ? commandConfig : config)
-                : (entry.second.Output ? config : commandConfig);
-              std::string const oldPath = entry.first->GetFullPath(depConfig);
-              std::string const newPath = cmStrCat(
-                binaryDir, "/",
-                ReprobuildConfigFullPath(binaryDir, oldPath, depConfig, true));
-              if (oldPath != newPath) {
-                ReprobuildReplacePath(argv[j], oldPath, newPath);
-              }
+      // artifact into `<config>/`. `configArtifactArgvRewrite` rewrites each
+      // location of a non-imported executable in an argv to the artifact of
+      // the config that location was evaluated for, for both the wrapper's
+      // command lines and an inlined argv, so the two run the same
+      // executable. The config is the one of the part of the argument the
+      // location was evaluated in (cmCustomCommandGenerator::TargetRange),
+      // as CMake evaluates it for Ninja Multi-Config: argv[0] for the
+      // command config (a bare target name or `$<TARGET_FILE:...>`), any
+      // other argument for the output config (`$<TARGET_FILE:...>`), and
+      // `$<COMMAND_CONFIG:...>` or `$<OUTPUT_CONFIG:...>` for the config it
+      // names. Both configs' locations are the same string, so a record
+      // per custom command (which configs it uses a target for) could not
+      // tell two arguments that name one target for both configs apart.
+      ReprobuildArgvRewrite configArtifactArgvRewrite;
+      if (multiConfig) {
+        configArtifactArgvRewrite =
+          [&binaryDir](
+            std::vector<std::string>& argv,
+            std::vector<
+              std::vector<cmCustomCommandGenerator::TargetRange>> const&
+              targetRanges) {
+            for (std::size_t j = 0; j < argv.size() && j < targetRanges.size();
+                 ++j) {
+              ReprobuildRewriteTargetLocations(argv[j], targetRanges[j],
+                                               binaryDir);
             }
-          }
-        };
-      };
+          };
+      }
       // Resolves one DEPENDS entry of a custom command to the input path it
       // names, relative to the build tree, the way the Ninja generators
       // resolve it: a target name is looked up for the command config
@@ -4053,7 +4075,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             cm::append(commandLines,
                        ReprobuildCustomCommandLines(
                          ccg, true, lg->GetCurrentBinaryDirectory(),
-                         commandConfigArgvRewrite(ccg)));
+                         configArtifactArgvRewrite));
           };
           for (cmCustomCommand const& cc : utilityCommands) {
             appendCustomCommand(cc);
@@ -4215,7 +4237,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                                        config);
           std::vector<std::string> commandLines = ReprobuildCustomCommandLines(
             ccg, true, lg->GetCurrentBinaryDirectory(),
-            commandConfigArgvRewrite(ccg));
+            configArtifactArgvRewrite);
           if (commandLines.empty()) {
             continue;
           }
@@ -4324,15 +4346,15 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                 ? lg->GetCurrentBinaryDirectory()
                 : ccg.GetWorkingDirectory(),
               lg->GetCurrentBinaryDirectory());
-            std::size_t commandIndex = 0;
+            std::vector<std::vector<cmCustomCommandGenerator::TargetRange>>
+              targetRanges;
             std::vector<std::string> inlineArgv =
               startDir == cmSystemTools::CollapseFullPath(binaryDir)
-              ? ReprobuildCustomCommandArgv(ccg, 0, commandIndex)
+              ? ReprobuildCustomCommandArgv(ccg, 0, targetRanges)
               : std::vector<std::string>();
             if (!inlineArgv.empty()) {
-              if (ReprobuildArgvRewrite const rewrite =
-                    commandConfigArgvRewrite(ccg)) {
-                rewrite(inlineArgv, commandIndex);
+              if (configArtifactArgvRewrite) {
+                configArtifactArgvRewrite(inlineArgv, targetRanges);
               }
               custom.Inline = true;
               custom.InlineArgv = std::move(inlineArgv);
@@ -5429,7 +5451,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                                            config);
               std::vector<std::string> commandLines =
                 ReprobuildCustomCommandLines(ccg, false, std::string(),
-                                             commandConfigArgvRewrite(ccg));
+                                             configArtifactArgvRewrite);
               if (commandLines.empty()) {
                 continue;
               }
