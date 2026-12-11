@@ -3060,6 +3060,42 @@ int cmGlobalReprobuildGenerator::RunLinkWithImportLibrary(
   return 0;
 }
 
+int cmGlobalReprobuildGenerator::RunCreateArchive(
+  std::vector<std::string> const& args)
+{
+  // args: <cmake> <command> <archive> -- <archive-command...>
+  std::string const command = CreateArchiveCommand();
+  if (args.size() < 5 || args[2].empty() || args[3] != "--") {
+    std::cerr << command << ": usage: cmake -E " << command
+              << " <archive> -- <archive-command...>\n";
+    return 1;
+  }
+  std::string const& archive = args[2];
+  std::vector<std::string> const archiveCommand(args.begin() + 4, args.end());
+
+  // The archive is created from this command's objects alone. `ar r` would
+  // otherwise update an archive an earlier run left: it replaces the members
+  // it is given and keeps the rest, so a member compiled from a source the
+  // target no longer lists would survive. A missing archive is not an error:
+  // a first run has nothing to remove.
+  cmsys::Status const removed = cmSystemTools::RemoveFile(archive);
+  if (!removed) {
+    std::cerr << command << ": cannot remove the previous archive " << archive
+              << ": " << removed.GetString() << '\n';
+    return 1;
+  }
+
+  int archiveResult = 0;
+  if (!cmSystemTools::RunSingleCommand(archiveCommand, nullptr, nullptr,
+                                       &archiveResult, nullptr,
+                                       cmSystemTools::OUTPUT_PASSTHROUGH)) {
+    std::cerr << command << ": could not run the archive command: "
+              << cmSystemTools::PrintSingleCommand(archiveCommand) << '\n';
+    return 1;
+  }
+  return archiveResult;
+}
+
 bool cmGlobalReprobuildGenerator::FindMakeProgram(cmMakefile* mf)
 {
   // The Reprobuild generator emits provider metadata that the `repro` CLI
@@ -6109,19 +6145,41 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                        gt->GetName()));
             return;
           }
-          // Inline-exec: emit a single `ar rcs <output> <objects…>`
-          // invocation. The flags collapse what the old multi-step shell
-          // wrapper did
-          // (`rm -f output; ar qc output objects…; ranlib output`) into one
-          // direct call: `r` replaces matching members (so re-runs don't
-          // accumulate duplicates the way `qc` would), `c` suppresses the
-          // "creating archive" warning, and `s` writes the symbol table —
-          // i.e. ar performs its own ranlib step. CMAKE_RANLIB is not invoked
+          // Inline-exec: one action creates the archive with
+          // `ar rcs <output> <objects…>`, which does what the old multi-step
+          // shell wrapper (`rm -f output; ar qc output objects…; ranlib
+          // output`) did after its `rm`: `c` suppresses the "creating
+          // archive" warning, and `s` writes the symbol table — i.e. ar
+          // performs its own ranlib step. CMAKE_RANLIB is not invoked
           // separately on the modern toolchains the bench exercises; if an
           // AIX-style toolchain ever needs a follow-up ranlib edge we can
           // add it as a second inline-exec depending on this one.
-          std::vector<std::string> archiveArgv = { arTool };
-          if (ReprobuildDriverHasMsvcFrontend(lg->GetMakefile(), linkLang)) {
+          //
+          // The `rm` still has to happen, and it happens in the same action:
+          // the line runs under `cmake -E __reprobuild_create_archive
+          // <output> --` (RunCreateArchive), which removes the archive and
+          // then runs `ar`. `r` replaces the members it is given and keeps
+          // every other member of an existing archive, so updating the
+          // archive an earlier build left would keep the member of a source
+          // the target no longer lists: a consumer would link code a clean
+          // build does not have, and the action cache would record that
+          // archive under the new object list. CMake's own rule deletes the
+          // archive first for the same reason (cmNinjaNormalTargetGenerator).
+          // The removal is part of the command rather than an engine-side
+          // removal so that `reprobuild.nim` and `trycompile.rbsz`, which
+          // carry each action's argv but not such a removal, describe the
+          // same action.
+          std::vector<std::string> archiveArgv;
+          bool const msvcLibrarian =
+            ReprobuildDriverHasMsvcFrontend(lg->GetMakefile(), linkLang);
+          if (!msvcLibrarian) {
+            archiveArgv = {
+              cmSystemTools::GetCMakeCommand(), "-E",
+              cmGlobalReprobuildGenerator::CreateArchiveCommand(), output, "--"
+            };
+          }
+          archiveArgv.push_back(arTool);
+          if (msvcLibrarian) {
             // The librarian of an MSVC-frontend toolchain (lib.exe,
             // llvm-lib) reads `rcs` as an input file. Its line is CMake's
             // CMAKE_<LANG>_CREATE_STATIC_LIBRARY (Windows-MSVC.cmake):
@@ -6144,7 +6202,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             archiveArgv.push_back(output);
           }
           cm::append(archiveArgv, linkObjects);
-          if (ReprobuildDriverHasMsvcFrontend(lg->GetMakefile(), linkLang)) {
+          if (msvcLibrarian) {
             // The arguments after the program, for the response file a
             // long line is passed in (below).
             target.LinkAction.Args.assign(archiveArgv.begin() + 1,

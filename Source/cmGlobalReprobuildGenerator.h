@@ -117,6 +117,30 @@ public:
     return "__reprobuild_create_def";
   }
 
+  // The command name of the internal `cmake -E` step that creates a static
+  // library afresh on a toolchain whose archiver is `ar`:
+  // `cmake -E __reprobuild_create_archive <archive> -- <archive-command...>`.
+  static char const* CreateArchiveCommand()
+  {
+    return "__reprobuild_create_archive";
+  }
+
+  // Implements `cmake -E __reprobuild_create_archive <archive> --
+  //   <archive-command...>`.
+  //
+  // Removes <archive>, then runs <archive-command> (`<CMAKE_AR> rcs
+  // <archive> <objects...>`) and returns its exit code. `ar r` replaces the
+  // members it is given and keeps every other member of an existing archive,
+  // so without the removal a member compiled from a source the target no
+  // longer lists would survive in an archive an earlier build left: a
+  // consumer would link code a clean build does not have, and the action
+  // cache would record that archive under the new object list. CMake's own
+  // rules delete the archive before creating it for the same reason
+  // (cmNinjaNormalTargetGenerator, "First, delete the existing archive").
+  // Implemented in cmGlobalReprobuildGenerator.cxx beside
+  // RunLinkWithImportLibrary.
+  static int RunCreateArchive(std::vector<std::string> const& args);
+
 private:
   void WriteProviderMetadata();
   void WriteTryCompilePerConfigLocFiles();

@@ -260,6 +260,20 @@ add_test(NAME e2e_cmake_reprobuild_graph_descriptions_agree
     -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
     -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/graph-descriptions-agree
     -P ${_ReprobuildGeneratorTestDir}/graph-descriptions-agree.cmake)
+# A static library that `ar` writes holds, after a source has left it, the
+# members a clean build gives it, in a build directory configured afresh over
+# an earlier build's outputs and in the action cache.
+# POSIX hosts: the archiver is `ar` (an MSVC librarian replaces the library).
+if(CMAKE_HOST_UNIX)
+  add_test(NAME e2e_cmake_reprobuild_archive_drops_removed_source
+    COMMAND ${CMAKE_CMAKE_COMMAND}
+      -DTEST_CMAKE=${CMAKE_CMAKE_COMMAND}
+      -DTEST_REPROBUILD_REPRO=${_ReprobuildBin}
+      -DTEST_REPROBUILD_SOURCE_ROOT=${_ReprobuildSourceRoot}
+      -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+      -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/archive-drops-removed-source
+      -P ${_ReprobuildGeneratorTestDir}/archive-drops-removed-source.cmake)
+endif()
 add_test(NAME e2e_cmake_reprobuild_msvc_import_library_metadata
   COMMAND ${CMAKE_CMAKE_COMMAND}
     -DCMAKE_COMMAND=${CMAKE_CMAKE_COMMAND}

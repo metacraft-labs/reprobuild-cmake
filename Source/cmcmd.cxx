@@ -1277,6 +1277,11 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         cmGlobalReprobuildGenerator::LinkWithImportLibraryCommand()) {
       return cmGlobalReprobuildGenerator::RunLinkWithImportLibrary(args);
     }
+    // Reprobuild generator: a static library created afresh by `ar`, so no
+    // member of an earlier build survives (see cmGlobalReprobuildGenerator.h).
+    if (args[1] == cmGlobalReprobuildGenerator::CreateArchiveCommand()) {
+      return cmGlobalReprobuildGenerator::RunCreateArchive(args);
+    }
 #endif
 
     // Echo string
