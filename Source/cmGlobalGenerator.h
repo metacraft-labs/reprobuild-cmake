@@ -254,6 +254,20 @@ public:
                  bool fast, std::string& output, cmMakefile* mf);
 
   /**
+   * Whether a TryCompile that failed with `result` and `output` failed for
+   * a reason of the build tool's own, such as an installation it cannot
+   * run, and not because the project did not compile or link.  Returns the
+   * build tool's diagnostic when it did: try_compile() then reports an
+   * error instead of a result, which CMake would cache as the answer to
+   * the check.  By default the build tool's exit status alone decides.
+   */
+  virtual cm::optional<std::string> TryCompileBuildSystemFailure(
+    int /*result*/, std::string const& /*output*/) const
+  {
+    return cm::nullopt;
+  }
+
+  /**
    * Build a file given the following information. This is a more direct call
    * that is used by both CTest and TryCompile. If target name is NULL or
    * empty then all is assumed. clean indicates if a "make clean" should be

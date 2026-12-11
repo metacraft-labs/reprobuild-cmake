@@ -8092,3 +8092,56 @@ cmGlobalReprobuildGenerator::GenerateBuildCommand(
   }
   return commands;
 }
+
+// A try_compile project is built by `repro build` unless a native make is
+// on PATH (see GenerateBuildCommand). `repro build` exits 1 when an action
+// fails, and says so on stderr (`repro build: action failed: <id> (exit
+// code <n>)`), but it also exits 1 when the build fails for a reason of its
+// own: when it cannot run the direct try_compile provider, decode
+// `trycompile.rbsz` or reach its build daemon, say. It then says
+// `repro build: error: <message>`, or `daemon-hosted build failed:
+// <message>` when its build daemon hosted the build, and an action it never
+// launched (RunQuota stopped it, or it failed before a launch) is reported
+// as `repro build: action not started: <id> ...`. In each of these cases
+// the project's own compile or link decided nothing, so the check has no
+// answer. The diagnostic, from its first line on, is returned for
+// try_compile() to report instead of a negative result, which
+// CMakeCache.txt would keep. A stderr that is not a terminal gets a bare
+// carriage return before each of these lines, so a line may begin after
+// one.
+cm::optional<std::string>
+cmGlobalReprobuildGenerator::TryCompileBuildSystemFailure(
+  int result, std::string const& output) const
+{
+  if (result == 0) {
+    return cm::nullopt;
+  }
+  static char const* const diagnostics[] = {
+    "repro build: error: ",
+    "daemon-hosted build failed: ",
+    "repro build: action not started: ",
+  };
+  std::string::size_type lineStart = 0;
+  while (lineStart < output.size()) {
+    std::string::size_type lineEnd = output.find_first_of("\r\n", lineStart);
+    if (lineEnd == std::string::npos) {
+      lineEnd = output.size();
+    }
+    cm::string_view const line(output.data() + lineStart, lineEnd - lineStart);
+    for (char const* diagnostic : diagnostics) {
+      if (!cmHasPrefix(line, diagnostic)) {
+        continue;
+      }
+      std::vector<std::string> lines;
+      for (std::string const& rest :
+           cmTokenize(output.substr(lineStart), "\r\n")) {
+        if (!cmTrimWhitespace(rest).empty()) {
+          lines.push_back(rest);
+        }
+      }
+      return cmJoin(lines, "\n");
+    }
+    lineStart = lineEnd + 1;
+  }
+  return cm::nullopt;
+}
