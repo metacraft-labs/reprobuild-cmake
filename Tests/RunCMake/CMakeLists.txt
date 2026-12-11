@@ -839,6 +839,21 @@ add_test(NAME e2e_cmake_reprobuild_builtin_install_and_test_targets
     -DTEST_REPROBUILD_REPRO=${_ReprobuildBin}
     -DTEST_RUNQUOTAD=${_RunQuotaDaemonBin}
     -P ${_ReprobuildGeneratorTestDir}/e2e.cmake)
+# A custom target with no COMMAND is a public target, and the targets that
+# depend on it are ordered after what it depends on. Like
+# graph_descriptions_agree, it also builds through reprobuild.nim, so it
+# compiles that recipe.
+add_test(NAME e2e_cmake_reprobuild_custom_targets_without_commands
+  COMMAND ${CMAKE_CMAKE_COMMAND}
+    -DCMAKE_COMMAND=${CMAKE_CMAKE_COMMAND}
+    -DTEST_MODE=custom_targets_without_commands
+    -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/custom-targets-without-commands
+    -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+    -DTEST_REPROBUILD_SOURCE_ROOT=${_ReprobuildSourceRoot}
+    -DTEST_REPROBUILD_REPO=${_ReprobuildSourceRoot}
+    -DTEST_REPROBUILD_REPRO=${_ReprobuildBin}
+    -DTEST_RUNQUOTAD=${_RunQuotaDaemonBin}
+    -P ${_ReprobuildGeneratorTestDir}/e2e.cmake)
 add_test(NAME e2e_cmake_reprobuild_regeneration_refresh
   COMMAND ${CMAKE_CMAKE_COMMAND}
     -DCMAKE_COMMAND=${CMAKE_CMAKE_COMMAND}

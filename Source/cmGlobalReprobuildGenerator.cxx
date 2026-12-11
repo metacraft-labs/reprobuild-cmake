@@ -2588,6 +2588,11 @@ struct ReprobuildTarget
   std::string HcrLinkGraph;
   std::string HcrLinkGraphAction;
   bool IsUtility = false;
+  // A utility target with nothing to run and nothing to read, such as
+  // `add_custom_target(name)` with no COMMAND and no DEPENDS. Ninja writes
+  // it as a phony; here it is an aggregate of the targets it depends on and
+  // owns no action (it has no UtilityAction).
+  bool IsAggregate = false;
   bool HasLinkAction = false;
   bool IncludeInAll = true;
   bool IsCrossConfig = false;
@@ -4065,10 +4070,13 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
               appendCustomCommand(*cc);
             }
           }
-          if (commandLines.empty()) {
-            continue;
-          }
 
+          // A utility target with no command line is still a logical target.
+          // That is one with no rule and no build event, such as
+          // `add_custom_target(name)` with no COMMAND and no DEPENDS (a rule
+          // always echoes its comment, empty or not). Ninja writes it as a
+          // phony; it becomes an aggregate below, so it has a public target
+          // and the targets that depend on it wait for what it depends on.
           ReprobuildTarget target;
           target.BaseName = gt->GetName();
           target.Name = ReprobuildTargetName(gt->GetName(), config,
@@ -4085,6 +4093,12 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             for (auto const& utility : gt->GetUtilities()) {
               target.TargetDeps.push_back(utility.Value.first);
             }
+          }
+          if (commandLines.empty() && utilityInputs.empty() &&
+              utilityLinkDeps.empty() && utilityOutputs.empty()) {
+            target.IsAggregate = true;
+            buildTargets.push_back(std::move(target));
+            continue;
           }
           target.UtilityAction.Id =
             ReprobuildSafeId(cmStrCat("custom-", gt->GetName(), configSuffix));
@@ -6858,21 +6872,65 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
     }
   };
 
-  std::map<std::string, std::vector<std::string>> targetTerminals;
-  for (ReprobuildTarget const& target : buildTargets) {
-    targetTerminals[target.Name] = terminalActionIds(target);
-  }
-  for (ReprobuildTarget& target : buildTargets) {
-    std::vector<std::string> deps;
+  // The names, in this configuration, of the targets `target` depends on.
+  // A build event may name its own TARGET_FILE. Its position in the
+  // target's action chain already orders that reference; feeding the
+  // terminal action back into the initial actions creates a cycle.
+  auto targetDepNames = [multiConfig](ReprobuildTarget const& target) {
+    std::vector<std::string> names;
     for (std::string const& depName : target.TargetDeps) {
       std::string const depTargetName = ReprobuildTargetName(
         depName, target.OutputConfig, target.CommandConfig, multiConfig);
-      // A build event may name its own TARGET_FILE. Its position in the
-      // target's action chain already orders that reference; feeding the
-      // terminal action back into the initial actions creates a cycle.
-      if (depTargetName == target.Name) {
-        continue;
+      if (depTargetName != target.Name) {
+        ReprobuildAppendUnique(names, depTargetName);
       }
+    }
+    return names;
+  };
+
+  // The actions a dependent of each target waits for. An aggregate owns no
+  // action, so a dependent waits for what the aggregate depends on, through
+  // any aggregate among those. A name with no entry here is a target with
+  // nothing to build: an imported, interface or global target.
+  std::map<std::string, std::vector<std::string>> targetTerminals;
+  {
+    std::map<std::string, ReprobuildTarget const*> targetsByName;
+    for (ReprobuildTarget const& target : buildTargets) {
+      targetsByName[target.Name] = &target;
+    }
+    std::function<std::vector<std::string>(ReprobuildTarget const&)>
+      resolveTerminals =
+        [&](ReprobuildTarget const& target) -> std::vector<std::string> {
+      auto const known = targetTerminals.find(target.Name);
+      if (known != targetTerminals.end()) {
+        return known->second;
+      }
+      if (!target.IsAggregate) {
+        return targetTerminals[target.Name] = terminalActionIds(target);
+      }
+      // Entered before the members are resolved, so a cycle stops here.
+      targetTerminals.emplace(target.Name, std::vector<std::string>());
+      std::vector<std::string> ids;
+      for (std::string const& depTargetName : targetDepNames(target)) {
+        auto const dep = targetsByName.find(depTargetName);
+        if (dep != targetsByName.end()) {
+          for (std::string const& id : resolveTerminals(*dep->second)) {
+            ReprobuildAppendUnique(ids, id);
+          }
+        }
+      }
+      return targetTerminals[target.Name] = ids;
+    };
+    for (ReprobuildTarget const& target : buildTargets) {
+      resolveTerminals(target);
+    }
+  }
+  for (ReprobuildTarget& target : buildTargets) {
+    if (target.IsAggregate) {
+      continue;
+    }
+    std::vector<std::string> deps;
+    for (std::string const& depTargetName : targetDepNames(target)) {
       auto const it = targetTerminals.find(depTargetName);
       if (it != targetTerminals.end()) {
         cm::append(deps, it->second);
@@ -6884,7 +6942,9 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
   std::vector<std::string> allTargetDeps;
   for (ReprobuildTarget const& target : buildTargets) {
     if (target.IncludeInAll) {
-      cm::append(allTargetDeps, terminalActionIds(target));
+      for (std::string const& id : targetTerminals[target.Name]) {
+        ReprobuildAppendUnique(allTargetDeps, id);
+      }
     }
   }
 
@@ -7371,7 +7431,47 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
     provider << ", commandStatsId = "
              << ReprobuildEscape(ReprobuildCommandStatsId(action.Id)) << ")\n";
   };
+  // Aggregates follow every other target, each after the aggregates it
+  // names: reprobuild.nim binds a target to a variable before another can
+  // name it, and the direct provider resolves a member only by a name it has
+  // already registered. Members are indexes into `buildTargets`.
+  std::vector<std::size_t> aggregateOrder;
+  std::map<std::string, std::vector<std::size_t>> aggregateMembers;
+  {
+    std::map<std::string, std::size_t> targetIndex;
+    for (std::size_t i = 0; i < buildTargets.size(); ++i) {
+      targetIndex.emplace(buildTargets[i].Name, i);
+    }
+    std::set<std::string> placed;
+    std::function<void(std::size_t)> place = [&](std::size_t index) {
+      ReprobuildTarget const& target = buildTargets[index];
+      if (!placed.insert(target.Name).second) {
+        return;
+      }
+      std::vector<std::size_t> members;
+      for (std::string const& depTargetName : targetDepNames(target)) {
+        auto const dep = targetIndex.find(depTargetName);
+        if (dep == targetIndex.end()) {
+          continue;
+        }
+        if (buildTargets[dep->second].IsAggregate) {
+          place(dep->second);
+        }
+        members.push_back(dep->second);
+      }
+      aggregateMembers[target.Name] = std::move(members);
+      aggregateOrder.push_back(index);
+    };
+    for (std::size_t i = 0; i < buildTargets.size(); ++i) {
+      if (buildTargets[i].IsAggregate) {
+        place(i);
+      }
+    }
+  }
   for (ReprobuildTarget const& target : buildTargets) {
+    if (target.IsAggregate) {
+      continue;
+    }
     if (target.IsUtility) {
       writeAction(target.UtilityAction);
       provider << "    let " << target.Var << " = target("
@@ -7425,6 +7525,22 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
       }
       provider << "])\n";
     }
+  }
+  for (std::size_t const index : aggregateOrder) {
+    ReprobuildTarget const& target = buildTargets[index];
+    provider << "    let " << target.Var << " = aggregate("
+             << ReprobuildEscape(target.Name);
+    std::vector<std::size_t> const& members = aggregateMembers[target.Name];
+    if (!members.empty()) {
+      provider << ", targets = @[";
+      char const* memberSep = "";
+      for (std::size_t const member : members) {
+        provider << memberSep << buildTargets[member].Var;
+        memberSep = ", ";
+      }
+      provider << "]";
+    }
+    provider << ")\n";
   }
   if (multiConfig) {
     using TargetConfigKey = std::tuple<std::string, std::string, std::string>;
@@ -7718,7 +7834,21 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
       directTargets.push_back(std::move(descriptor));
     };
     for (ReprobuildTarget const& target : buildTargets) {
-      pushTarget(target);
+      if (!target.IsAggregate) {
+        pushTarget(target);
+      }
+    }
+    // The aggregates `aggregate(...)` declares in reprobuild.nim, in the
+    // same order.
+    for (std::size_t const index : aggregateOrder) {
+      ReprobuildTarget const& target = buildTargets[index];
+      ReprobuildTryCompileTargetDescriptor descriptor;
+      descriptor.Name = target.Name;
+      descriptor.IsAggregate = true;
+      for (std::size_t const member : aggregateMembers[target.Name]) {
+        descriptor.ChildTargets.push_back(buildTargets[member].Name);
+      }
+      directTargets.push_back(std::move(descriptor));
     }
 
     // v3 cross-config descriptors. Empty in single-config builds — that

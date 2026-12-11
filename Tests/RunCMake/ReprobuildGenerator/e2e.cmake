@@ -768,12 +768,62 @@ function(run_build_expect_failure binary_dir target socket out_var)
   set(${out_var} "${output}" PARENT_SCOPE)
 endfunction()
 
+# `run_build` that hands back the exit status instead of failing, for a mode
+# that collects every violation before it reports them. Further arguments go
+# to `repro build`, after the e2e build-tool options.
+function(run_build_capture binary_dir target socket out_var result_var)
+  foreach(var IN ITEMS TEST_REPROBUILD_REPRO TEST_REPROBUILD_SOURCE_ROOT)
+    if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
+      message(FATAL_ERROR "${var} is required for Reprobuild build gates")
+    endif()
+  endforeach()
+  require_tool("${TEST_REPROBUILD_REPRO}" "repro")
+  set(command
+    "${CMAKE_COMMAND}" -E env
+      "RUNQUOTA_SOCKET=${socket}"
+      "REPROBUILD_WORK_ROOT=${binary_dir}/CMakeFiles/reprobuild/work-root"
+      "REPROBUILD_REPRO=${TEST_REPROBUILD_REPRO}"
+      "REPROBUILD_SOURCE_ROOT=${TEST_REPROBUILD_SOURCE_ROOT}"
+      "${CMAKE_COMMAND}" --build "${binary_dir}")
+  if(NOT "${target}" STREQUAL "")
+    list(APPEND command --target "${target}")
+  endif()
+  list(APPEND command ${REPROBUILD_E2E_BUILD_TOOL_OPTIONS} ${ARGN})
+  execute_process(
+    COMMAND ${command}
+    OUTPUT_VARIABLE stdout
+    ERROR_VARIABLE stderr
+    RESULT_VARIABLE result
+    ENCODING UTF8)
+  set(${out_var} "${stdout}\n${stderr}" PARENT_SCOPE)
+  set(${result_var} "${result}" PARENT_SCOPE)
+endfunction()
+
 function(report_path_from_output output out_var)
   string(REGEX MATCH "buildReport: ([^\n\r]+)" match "${output}")
   if(NOT CMAKE_MATCH_1)
     message(FATAL_ERROR "Build output did not include buildReport path.\n${output}")
   endif()
   set(${out_var} "${CMAKE_MATCH_1}" PARENT_SCOPE)
+endfunction()
+
+# Reads the build report a `--write-report` build names in its output, and
+# returns the report's provider route and the ids of the actions it lists.
+function(report_route_and_action_ids output route_var ids_var)
+  report_path_from_output("${output}" report_path)
+  file(READ "${report_path}" report)
+  string(JSON route GET "${report}" providerRoute)
+  string(JSON count LENGTH "${report}" actions)
+  set(ids "")
+  if(count GREATER 0)
+    math(EXPR last "${count} - 1")
+    foreach(index RANGE 0 ${last})
+      string(JSON id GET "${report}" actions ${index} id)
+      list(APPEND ids "${id}")
+    endforeach()
+  endif()
+  set(${route_var} "${route}" PARENT_SCOPE)
+  set(${ids_var} "${ids}" PARENT_SCOPE)
 endfunction()
 
 function(assert_contains text expected label)
@@ -1701,6 +1751,38 @@ function(write_builtin_project source_dir project_name install_prefix)
     "install(TARGETS instapp RUNTIME DESTINATION bin)\n"
     "include(CPack)\n")
   file(WRITE "${source_dir}/main.c" "int main(void) { return 0; }\n")
+endfunction()
+
+# Custom targets with no COMMAND. `meta` has no DEPENDS either, so CMake
+# creates no custom command for it at all; Ninja writes it as a phony over
+# `tool` and `gen`. `app` depends on `meta` alone and includes the header
+# `gen` writes, so it compiles from a clean tree only when the ordering
+# through `meta` reaches `gen`. `meta` is in ALL and `app` is not, so `all`
+# reaches `gen` only through `meta`. `files` has a DEPENDS on a plain source
+# file and no COMMAND.
+function(write_custom_targets_without_commands_project source_dir project_name)
+  file(REMOVE_RECURSE "${source_dir}")
+  file(MAKE_DIRECTORY "${source_dir}")
+  file(WRITE "${source_dir}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 3.20)\n"
+    "project(${project_name} C)\n"
+    "add_executable(tool tool.c)\n"
+    "add_custom_target(gen\n"
+    "  COMMAND \"\${CMAKE_COMMAND}\" -E copy \"\${CMAKE_CURRENT_SOURCE_DIR}/gen.h.in\" \"\${CMAKE_CURRENT_BINARY_DIR}/gen.h\"\n"
+    "  BYPRODUCTS \"\${CMAKE_CURRENT_BINARY_DIR}/gen.h\"\n"
+    "  VERBATIM)\n"
+    "add_custom_target(meta ALL)\n"
+    "add_dependencies(meta tool gen)\n"
+    "add_executable(app EXCLUDE_FROM_ALL main.c)\n"
+    "target_include_directories(app PRIVATE \"\${CMAKE_CURRENT_BINARY_DIR}\")\n"
+    "add_dependencies(app meta)\n"
+    "add_custom_target(files DEPENDS \"\${CMAKE_CURRENT_SOURCE_DIR}/data.txt\")\n")
+  file(WRITE "${source_dir}/tool.c" "int main(void) { return 0; }\n")
+  file(WRITE "${source_dir}/gen.h.in" "#define GENERATED_STATUS 0\n")
+  file(WRITE "${source_dir}/main.c"
+    "#include \"gen.h\"\n"
+    "int main(void) { return GENERATED_STATUS; }\n")
+  file(WRITE "${source_dir}/data.txt" "data\n")
 endfunction()
 
 function(write_regeneration_project source_dir project_name value)
@@ -4403,6 +4485,149 @@ elseif(TEST_MODE STREQUAL "builtin_install_and_test_targets")
   assert_contains("${package_source_output}" "selectedTarget: package_source" "package_source target output")
   assert_file_exists("${builtin_binary_dir}/reprobuild-builtins-pkg.tar.gz" "package target")
   assert_file_exists("${builtin_binary_dir}/reprobuild-builtins-src.tar.gz" "package_source target")
+elseif(TEST_MODE STREQUAL "custom_targets_without_commands")
+  # A custom target with no COMMAND is still a CMake logical target. It is a
+  # public target -- listed by `help`, buildable by name -- and a target that
+  # depends on it waits for everything it depends on. The configure describes
+  # each target twice, in the trycompile.rbsz envelope and in reprobuild.nim,
+  # and the builds below go through each. Each violation is collected, so one
+  # run reports all of them.
+  set(nocmd_source_dir "${TEST_BINARY_ROOT}/nocmd-src")
+  write_custom_targets_without_commands_project("${nocmd_source_dir}" ReprobuildNoCommands)
+
+  # Control: under Ninja the same project builds `app` from a clean tree and
+  # builds `meta`, `files` and `all` by name.
+  find_program(nocmd_ninja NAMES ninja)
+  if(nocmd_ninja)
+    set(nocmd_ninja_dir "${TEST_BINARY_ROOT}/nocmd-ninja")
+    configure_with_generator("Ninja" "${nocmd_source_dir}" "${nocmd_ninja_dir}")
+    foreach(nocmd_target IN ITEMS app meta files all)
+      run_cmake_project_build("Ninja" "${nocmd_ninja_dir}" "${nocmd_target}" "control build of ${nocmd_target}")
+    endforeach()
+  else()
+    message(STATUS "ninja is not on PATH; the Ninja control did not run")
+  endif()
+
+  set(nocmd_failures "")
+  set(nocmd_app_dir "${TEST_BINARY_ROOT}/nocmd-app-build")
+  run_configure("${nocmd_source_dir}" "${nocmd_app_dir}" TRUE "")
+  file(STRINGS "${nocmd_app_dir}/reprobuild.nim" nocmd_help_lines
+    REGEX "buildAction\\(\"builtin-help\",")
+  if(NOT nocmd_help_lines MATCHES "\"The Reprobuild generator provides: ([^\"]*)\"")
+    message(FATAL_ERROR "The builtin-help action does not echo a target listing:\n${nocmd_help_lines}")
+  endif()
+  set(nocmd_help_listing "${CMAKE_MATCH_1}")
+  string(REPLACE " " ";" nocmd_help_listed "${nocmd_help_listing}")
+  foreach(expected IN ITEMS app tool gen meta files)
+    if(NOT expected IN_LIST nocmd_help_listed)
+      string(APPEND nocmd_failures
+        "\n- help does not list '${expected}': ${nocmd_help_listing}")
+    endif()
+  endforeach()
+
+  start_runquota("${TEST_BINARY_ROOT}" runquota_socket runquota_pid)
+  # Nothing has been built in this tree: `gen.h` exists for `app`'s compile
+  # only if `gen` ran first, and `app` reaches `gen` only through `meta`.
+  run_build_capture("${nocmd_app_dir}" "app" "${runquota_socket}"
+    nocmd_app_output nocmd_app_result)
+  if(NOT nocmd_app_result EQUAL 0)
+    string(APPEND nocmd_failures
+      "\n- building app from a clean tree failed; app depends on meta, "
+      "meta on gen, and gen writes the header app includes:\n"
+      "${nocmd_app_output}")
+  else()
+    report_route_and_action_ids("${nocmd_app_output}" nocmd_route nocmd_ids)
+    if(NOT nocmd_route STREQUAL "tier2a-trycompile-direct")
+      string(APPEND nocmd_failures
+        "\n- the app build did not read trycompile.rbsz: providerRoute is "
+        "'${nocmd_route}', not 'tier2a-trycompile-direct'")
+    endif()
+    execute_process(COMMAND "${nocmd_app_dir}/app" RESULT_VARIABLE nocmd_app_run)
+    if(NOT nocmd_app_run EQUAL 0)
+      string(APPEND nocmd_failures "\n- app built from a clean tree exited ${nocmd_app_run}")
+    endif()
+  endif()
+
+  # Each target by name in a tree of its own, so what it builds is only what
+  # it depends on.
+  foreach(nocmd_target IN ITEMS meta files)
+    set(nocmd_named_dir "${TEST_BINARY_ROOT}/nocmd-${nocmd_target}-build")
+    run_configure("${nocmd_source_dir}" "${nocmd_named_dir}" TRUE "")
+    run_build_capture("${nocmd_named_dir}" "${nocmd_target}" "${runquota_socket}"
+      nocmd_named_output nocmd_named_result)
+    if(NOT nocmd_named_result EQUAL 0)
+      string(APPEND nocmd_failures
+        "\n- building ${nocmd_target} by name failed:\n${nocmd_named_output}")
+    elseif(nocmd_target STREQUAL "meta")
+      foreach(built IN ITEMS tool gen.h)
+        if(NOT EXISTS "${nocmd_named_dir}/${built}")
+          string(APPEND nocmd_failures
+            "\n- building meta by name did not build ${built}:\n${nocmd_named_output}")
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  # `all` in the tree `app` was built in. Its build lists the actions of
+  # what `meta` depends on, whether or not they are up to date.
+  run_build_capture("${nocmd_app_dir}" "all" "${runquota_socket}"
+    nocmd_all_output nocmd_all_result)
+  if(NOT nocmd_all_result EQUAL 0)
+    string(APPEND nocmd_failures "\n- building all failed:\n${nocmd_all_output}")
+  else()
+    report_route_and_action_ids("${nocmd_all_output}" nocmd_route nocmd_ids)
+    foreach(expected IN ITEMS link-tool gen)
+      if(NOT expected IN_LIST nocmd_ids)
+        string(APPEND nocmd_failures
+          "\n- the all build does not list '${expected}': ${nocmd_ids}")
+      endif()
+    endforeach()
+  endif()
+
+  # The same through reprobuild.nim. With the envelope moved aside, `repro`
+  # reads that instead, as a `repro` without the trycompile provider does;
+  # --skip-cmake-regeneration keeps the regeneration edge from writing the
+  # envelope back. One tree, so the recipe is compiled once: `app` from a
+  # clean tree, then `meta` and `all` by name, whose builds list the actions
+  # of what `meta` depends on.
+  set(nocmd_nim_dir "${TEST_BINARY_ROOT}/nocmd-nim-build")
+  run_configure("${nocmd_source_dir}" "${nocmd_nim_dir}" TRUE "")
+  file(RENAME "${nocmd_nim_dir}/trycompile.rbsz"
+    "${nocmd_nim_dir}/trycompile.rbsz.hidden")
+  foreach(nocmd_target IN ITEMS app meta all)
+    run_build_capture("${nocmd_nim_dir}" "${nocmd_target}" "${runquota_socket}"
+      nocmd_nim_output nocmd_nim_result --skip-cmake-regeneration)
+    if(NOT nocmd_nim_result EQUAL 0)
+      string(APPEND nocmd_failures
+        "\n- building ${nocmd_target} through reprobuild.nim failed:\n"
+        "${nocmd_nim_output}")
+      continue()
+    endif()
+    report_route_and_action_ids("${nocmd_nim_output}" nocmd_route nocmd_ids)
+    if(NOT nocmd_route STREQUAL "compiled-provider")
+      string(APPEND nocmd_failures
+        "\n- the ${nocmd_target} build did not read reprobuild.nim: "
+        "providerRoute is '${nocmd_route}', not 'compiled-provider'")
+    endif()
+    if(nocmd_target STREQUAL "app")
+      execute_process(COMMAND "${nocmd_nim_dir}/app" RESULT_VARIABLE nocmd_app_run)
+      if(NOT nocmd_app_run EQUAL 0)
+        string(APPEND nocmd_failures
+          "\n- app built through reprobuild.nim exited ${nocmd_app_run}")
+      endif()
+    else()
+      foreach(expected IN ITEMS link-tool gen)
+        if(NOT expected IN_LIST nocmd_ids)
+          string(APPEND nocmd_failures
+            "\n- the ${nocmd_target} build through reprobuild.nim does not "
+            "list '${expected}': ${nocmd_ids}")
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  stop_runquota("${runquota_pid}")
+  if(NOT "${nocmd_failures}" STREQUAL "")
+    message(FATAL_ERROR "Custom targets without commands:${nocmd_failures}")
+  endif()
 elseif(TEST_MODE STREQUAL "regeneration_refresh")
   set(regen_source_dir "${TEST_BINARY_ROOT}/regen-src")
   set(regen_binary_dir "${TEST_BINARY_ROOT}/regen-build")
