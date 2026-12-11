@@ -1920,6 +1920,168 @@ function(write_cxx_modules_project source_dir project_name)
     "int main() { return answer() == 42 ? 0 : 1; }\n")
 endfunction()
 
+# The usual layout of a C++20 module library: the module is provided by a
+# library in another directory, and the executable that imports it is a
+# different target, so the BMI the importer reads is not built by any of the
+# importer's own compiles. The library's module itself imports a module of a
+# third target, so that BMI is in turn compiled against another target's.
+# `app` links the module library; `app2` reaches it through `wrap`, a library
+# with no module of its own, so CMake synthesizes no BMI-only target for
+# `app2`, which imports the BMIs the module libraries' own compiles write.
+function(write_cxx_modules_linked_project source_dir project_name)
+  file(REMOVE_RECURSE "${source_dir}")
+  file(MAKE_DIRECTORY "${source_dir}/lib")
+  file(WRITE "${source_dir}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 4.1)\n"
+    "project(${project_name} CXX)\n"
+    "set(CMAKE_CXX_STANDARD 20)\n"
+    "set(CMAKE_CXX_SCAN_FOR_MODULES ON)\n"
+    "add_subdirectory(lib)\n"
+    "add_executable(app main.cpp)\n"
+    "target_link_libraries(app PRIVATE mod)\n"
+    "add_executable(app2 main.cpp)\n"
+    "target_link_libraries(app2 PRIVATE wrap)\n")
+  file(WRITE "${source_dir}/lib/CMakeLists.txt"
+    "add_library(base STATIC)\n"
+    "target_sources(base PUBLIC FILE_SET CXX_MODULES FILES n.cppm)\n"
+    "add_library(mod STATIC)\n"
+    "target_sources(mod PUBLIC FILE_SET CXX_MODULES FILES m.cppm)\n"
+    "target_link_libraries(mod PUBLIC base)\n"
+    "add_library(wrap STATIC wrap.cpp)\n"
+    "target_link_libraries(wrap PUBLIC mod)\n")
+  file(WRITE "${source_dir}/lib/n.cppm"
+    "export module n;\n"
+    "export int base_value() { return 40; }\n")
+  file(WRITE "${source_dir}/lib/m.cppm"
+    "export module m;\n"
+    "import n;\n"
+    "export int answer() { return base_value() + 2; }\n")
+  file(WRITE "${source_dir}/lib/wrap.cpp"
+    "int wrap_value() { return 0; }\n")
+  file(WRITE "${source_dir}/main.cpp"
+    "import m;\n"
+    "int main() { return answer() == 42 ? 0 : 1; }\n")
+endfunction()
+
+# A C++20 module library installed with its module interface and exported,
+# as a package ships one, and a project that finds it and imports its module.
+# The importing project builds the imported module's BMI itself, from the
+# installed interface unit the exported CXX_MODULES file set names.
+function(write_cxx_modules_import_projects producer_dir consumer_dir project_name)
+  file(REMOVE_RECURSE "${producer_dir}" "${consumer_dir}")
+  file(MAKE_DIRECTORY "${producer_dir}" "${consumer_dir}")
+  file(WRITE "${producer_dir}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 4.1)\n"
+    "project(${project_name}Producer CXX)\n"
+    "add_library(mod STATIC)\n"
+    "target_sources(mod PUBLIC FILE_SET CXX_MODULES FILES m.cppm)\n"
+    "target_compile_features(mod PUBLIC cxx_std_20)\n"
+    "install(TARGETS mod EXPORT modTargets\n"
+    "  ARCHIVE DESTINATION lib\n"
+    "  FILE_SET CXX_MODULES DESTINATION modules)\n"
+    "install(EXPORT modTargets NAMESPACE imp::\n"
+    "  DESTINATION lib/cmake/modlib FILE modlib-config.cmake\n"
+    "  CXX_MODULES_DIRECTORY cxx-modules)\n")
+  file(WRITE "${producer_dir}/m.cppm"
+    "export module m;\n"
+    "export int answer() { return 42; }\n")
+  file(WRITE "${consumer_dir}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 4.1)\n"
+    "project(${project_name} CXX)\n"
+    "set(CMAKE_CXX_STANDARD 20)\n"
+    "set(CMAKE_CXX_SCAN_FOR_MODULES ON)\n"
+    "find_package(modlib CONFIG REQUIRED)\n"
+    "add_executable(app main.cpp)\n"
+    "target_link_libraries(app PRIVATE imp::mod)\n")
+  file(WRITE "${consumer_dir}/main.cpp"
+    "import m;\n"
+    "int main() { return answer() == 42 ? 0 : 1; }\n")
+endfunction()
+
+# clang++ and clang-scan-deps, the toolchain every C++20 module gate builds
+# with, or a skipped support profile for `test_name` when either is missing.
+function(resolve_cxx_modules_toolchain test_name compiler_var scanner_var)
+  find_program(TEST_CXX_MODULES_COMPILER NAMES clang++)
+  find_program(TEST_CXX_MODULES_SCAN_DEPS NAMES clang-scan-deps)
+  if(NOT TEST_CXX_MODULES_COMPILER OR NOT TEST_CXX_MODULES_SCAN_DEPS)
+    file(MAKE_DIRECTORY "${TEST_BINARY_ROOT}")
+    file(WRITE "${TEST_BINARY_ROOT}/support-profile.txt"
+      "${test_name}=skipped\n"
+      "reason=clang++ and clang-scan-deps are required for C++20 module scanning\n")
+    set(${compiler_var} "" PARENT_SCOPE)
+    set(${scanner_var} "" PARENT_SCOPE)
+    return()
+  endif()
+  set(${compiler_var} "${TEST_CXX_MODULES_COMPILER}" PARENT_SCOPE)
+  set(${scanner_var} "${TEST_CXX_MODULES_SCAN_DEPS}" PARENT_SCOPE)
+endfunction()
+
+# Configures and builds `source_dir` with the Ninja generator and the given
+# C++ module toolchain, failing the test when either step fails. `ARGN` is
+# passed to the configure.
+function(run_cxx_modules_ninja_build source_dir binary_dir ninja compiler scanner)
+  file(REMOVE_RECURSE "${binary_dir}")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -S "${source_dir}" -B "${binary_dir}" -G Ninja
+      "-DCMAKE_MAKE_PROGRAM=${ninja}"
+      "-DCMAKE_CXX_COMPILER=${compiler}"
+      "-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=${scanner}"
+      ${ARGN}
+    OUTPUT_VARIABLE stdout
+    ERROR_VARIABLE stderr
+    RESULT_VARIABLE result
+    ENCODING UTF8)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "Ninja configure of ${source_dir} failed.\n${stdout}\n${stderr}")
+  endif()
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${binary_dir}"
+    OUTPUT_VARIABLE stdout
+    ERROR_VARIABLE stderr
+    RESULT_VARIABLE result
+    ENCODING UTF8)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "Ninja build of ${source_dir} failed.\n${stdout}\n${stderr}")
+  endif()
+endfunction()
+
+# What a build that imports module `module` into `importer_source` of target
+# `target` must leave behind when the module comes from another target: the
+# importer's module map names a BMI of the module, the dynamic graph makes the
+# importer's compile depend on an action of another target, and that action
+# succeeded before the importer's compile was launched.
+function(assert_cxx_module_imported_from_other_target binary_dir target importer_source module build_output label)
+  set(importer_object "CMakeFiles/${target}.dir/${importer_source}.o")
+  set(modmap "${binary_dir}/${importer_object}.modmap")
+  assert_file_exists("${modmap}" "${label} importer module map")
+  file(READ "${modmap}" modmap_content)
+  # Clang's module map quotes each argument: -fmodule-file="<name>=<bmi>".
+  assert_matches("${modmap_content}" "-fmodule-file=\"?${module}=[^\r\n]+"
+    "${label} importer module map")
+  string(REPLACE "/" "_" importer_action "compile-${target}-${importer_object}")
+  file(GLOB fragments "${binary_dir}/CMakeFiles/reprobuild/dyndep/*_${target}-CXX.rbdyn")
+  list(LENGTH fragments fragment_count)
+  if(NOT fragment_count EQUAL 1)
+    message(FATAL_ERROR "${label}: expected one dynamic graph for ${target}, found ${fragment_count}: ${fragments}")
+  endif()
+  file(READ "${fragments}" fragment)
+  string(REPLACE "." "\\." importer_action_regex "${importer_action}")
+  string(REGEX MATCH "dep\t${importer_action_regex}\t([^\t\r\n]+)" dep_line "${fragment}")
+  set(provider_action "${CMAKE_MATCH_1}")
+  if("${provider_action}" STREQUAL "")
+    message(FATAL_ERROR "${label}: the dynamic graph gives ${importer_action} no module provider.\n${fragment}")
+  endif()
+  if("${provider_action}" MATCHES "^[a-z]+-${target}-")
+    message(FATAL_ERROR "${label}: ${importer_action} depends on ${provider_action}, an action of ${target} itself.\n${fragment}")
+  endif()
+  report_path_from_output("${build_output}" report_path)
+  file(READ "${report_path}" report)
+  assert_report_order("${report}"
+    "\"actionId\": \"${provider_action}\",\n      \"event\": \"asSucceeded\""
+    "\"actionId\": \"${importer_action}\",\n      \"event\": \"launched\""
+    "${label} provider/importer scheduler report")
+endfunction()
+
 function(write_fortran_modules_project source_dir project_name)
   file(REMOVE_RECURSE "${source_dir}")
   file(MAKE_DIRECTORY "${source_dir}")
@@ -4596,6 +4758,107 @@ elseif(TEST_MODE STREQUAL "cxx20_modules_dyndep")
     "\"actionId\": \"compile-app-CMakeFiles_app.dir_m.cppm.o\",\n      \"event\": \"asSucceeded\""
     "\"actionId\": \"compile-app-CMakeFiles_app.dir_main.cpp.o\",\n      \"event\": \"launched\""
     "C++20 provider/importer scheduler report")
+elseif(TEST_MODE STREQUAL "cxx20_modules_linked_target")
+  # `app` imports `m`, which `mod` provides, and `m` imports `n`, which `base`
+  # provides. CMake builds the BMIs an importer reads from another target in
+  # a target of its own that it synthesizes for that importer, so `app`'s
+  # build needs those targets' actions and the module information they
+  # collate. `app2` links `mod` through `wrap`, so it imports the BMIs that
+  # `mod` and `base` themselves write instead.
+  resolve_cxx_modules_toolchain(e2e_cmake_reprobuild_cxx20_modules_linked_target
+    linked_compiler linked_scanner)
+  if("${linked_compiler}" STREQUAL "")
+    return()
+  endif()
+  set(linked_source_dir "${TEST_BINARY_ROOT}/cxx20-linked-src")
+  set(linked_binary_dir "${TEST_BINARY_ROOT}/cxx20-linked-build")
+  write_cxx_modules_linked_project("${linked_source_dir}" ReprobuildCxx20LinkedModules)
+  # Control: the Ninja generator builds the same project with the same
+  # toolchain, so a failure below is the Reprobuild generator's.
+  find_program(TEST_NINJA NAMES ninja)
+  if(TEST_NINJA)
+    run_cxx_modules_ninja_build("${linked_source_dir}" "${TEST_BINARY_ROOT}/cxx20-linked-ninja"
+      "${TEST_NINJA}" "${linked_compiler}" "${linked_scanner}")
+  else()
+    message(STATUS "support-profile: ninja unavailable; the Ninja control build is skipped")
+  endif()
+  run_configure("${linked_source_dir}" "${linked_binary_dir}" TRUE ""
+    "-DCMAKE_CXX_COMPILER=${linked_compiler}"
+    "-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=${linked_scanner}")
+  # Each build writes the same scheduler report, and each one's module
+  # provider is an action no earlier build ran: `app2` imports from `mod`'s own
+  # compile, `app` from the BMI-only target synthesized for it.
+  start_runquota("${TEST_BINARY_ROOT}" runquota_socket runquota_pid)
+  run_build("${linked_binary_dir}" "app2" "${runquota_socket}" linked_wrapped_output)
+  assert_cxx_module_imported_from_other_target("${linked_binary_dir}" app2 main.cpp m
+    "${linked_wrapped_output}" "C++20 module of a target linked through another")
+  run_build("${linked_binary_dir}" "app" "${runquota_socket}" linked_output)
+  stop_runquota("${runquota_pid}")
+  assert_cxx_module_imported_from_other_target("${linked_binary_dir}" app main.cpp m
+    "${linked_output}" "C++20 module of a linked target")
+  foreach(linked_app IN ITEMS app app2)
+    execute_process(COMMAND "${linked_binary_dir}/${linked_app}" RESULT_VARIABLE linked_result)
+    if(NOT linked_result EQUAL 0)
+      message(FATAL_ERROR "C++20 linked-module executable ${linked_app} failed with ${linked_result}")
+    endif()
+  endforeach()
+elseif(TEST_MODE STREQUAL "cxx20_modules_imported_target")
+  # `app` imports `m` from an IMPORTED module library, found as an installed
+  # package. Its BMI is built in the importing project, by the target CMake
+  # synthesizes from the imported target's CXX_MODULES file set.
+  resolve_cxx_modules_toolchain(e2e_cmake_reprobuild_cxx20_modules_imported_target
+    imported_compiler imported_scanner)
+  if("${imported_compiler}" STREQUAL "")
+    return()
+  endif()
+  # The package is built and installed with the Ninja generator: an imported
+  # module library is a package someone else built, and Ninja is the
+  # generator whose C++ module exports CMake's own tests cover.
+  find_program(TEST_NINJA NAMES ninja)
+  if(NOT TEST_NINJA)
+    file(MAKE_DIRECTORY "${TEST_BINARY_ROOT}")
+    file(WRITE "${TEST_BINARY_ROOT}/support-profile.txt"
+      "e2e_cmake_reprobuild_cxx20_modules_imported_target=skipped\n"
+      "reason=ninja is required to build the imported module library\n")
+    return()
+  endif()
+  set(producer_source_dir "${TEST_BINARY_ROOT}/cxx20-import-producer-src")
+  set(producer_binary_dir "${TEST_BINARY_ROOT}/cxx20-import-producer-build")
+  set(producer_prefix "${TEST_BINARY_ROOT}/cxx20-import-prefix")
+  set(imported_source_dir "${TEST_BINARY_ROOT}/cxx20-import-src")
+  set(imported_binary_dir "${TEST_BINARY_ROOT}/cxx20-import-build")
+  write_cxx_modules_import_projects("${producer_source_dir}" "${imported_source_dir}"
+    ReprobuildCxx20ImportedModules)
+  run_cxx_modules_ninja_build("${producer_source_dir}" "${producer_binary_dir}"
+    "${TEST_NINJA}" "${imported_compiler}" "${imported_scanner}")
+  file(REMOVE_RECURSE "${producer_prefix}")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --install "${producer_binary_dir}" --prefix "${producer_prefix}"
+    OUTPUT_VARIABLE install_stdout
+    ERROR_VARIABLE install_stderr
+    RESULT_VARIABLE install_result
+    ENCODING UTF8)
+  if(NOT install_result EQUAL 0)
+    message(FATAL_ERROR "Installing the imported module library failed.\n${install_stdout}\n${install_stderr}")
+  endif()
+  set(modlib_dir "${producer_prefix}/lib/cmake/modlib")
+  # Control: the Ninja generator builds the importing project.
+  run_cxx_modules_ninja_build("${imported_source_dir}" "${TEST_BINARY_ROOT}/cxx20-import-ninja"
+    "${TEST_NINJA}" "${imported_compiler}" "${imported_scanner}"
+    "-Dmodlib_DIR=${modlib_dir}")
+  run_configure("${imported_source_dir}" "${imported_binary_dir}" TRUE ""
+    "-DCMAKE_CXX_COMPILER=${imported_compiler}"
+    "-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=${imported_scanner}"
+    "-Dmodlib_DIR=${modlib_dir}")
+  start_runquota("${TEST_BINARY_ROOT}" runquota_socket runquota_pid)
+  run_build("${imported_binary_dir}" "app" "${runquota_socket}" imported_output)
+  stop_runquota("${runquota_pid}")
+  execute_process(COMMAND "${imported_binary_dir}/app" RESULT_VARIABLE imported_result)
+  if(NOT imported_result EQUAL 0)
+    message(FATAL_ERROR "C++20 imported-module executable failed with ${imported_result}")
+  endif()
+  assert_cxx_module_imported_from_other_target("${imported_binary_dir}" app main.cpp m
+    "${imported_output}" "C++20 module of an imported target")
 elseif(TEST_MODE STREQUAL "dyndep_corruption_fails_closed")
   set(corrupt_source_dir "${TEST_BINARY_ROOT}/dyndep-corrupt-src")
   set(corrupt_binary_dir "${TEST_BINARY_ROOT}/dyndep-corrupt-build")

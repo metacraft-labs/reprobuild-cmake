@@ -19,6 +19,9 @@
 #include <cm/memory>
 #include <cmext/algorithm>
 
+#include <cm3p/json/value.h>
+#include <cm3p/json/writer.h>
+
 #include "cmsys/Directory.hxx"
 #include "cmsys/FStream.hxx"
 
@@ -27,6 +30,7 @@
 #include "cmCustomCommand.h"
 #include "cmCustomCommandGenerator.h"
 #include "cmDocumentationEntry.h"
+#include "cmDyndepCollation.h"
 #include "cmFileSetMetadata.h"
 #include "cmGeneratedFileStream.h"
 #include "cmGeneratorExpression.h"
@@ -34,6 +38,7 @@
 #include "cmGeneratorFileSets.h"
 #include "cmGeneratorTarget.h"
 #include "cmGlobalGeneratorFactory.h"
+#include "cmImportedCxxModuleInfo.h"
 #include "cmLinkLineComputer.h"
 #include "cmLinkLineDeviceComputer.h"
 #include "cmList.h"
@@ -47,6 +52,7 @@
 #include "cmStateTypes.h"
 #include "cmStringAlgorithms.h"
 #include "cmSystemTools.h"
+#include "cmTarget.h"
 #include "cmValue.h"
 #include "cmake.h"
 
@@ -2394,17 +2400,37 @@ bool ReprobuildWriteDyndepActionMap(
   return true;
 }
 
+// The target dependency information `cmake -E cmake_ninja_dyndep` collates a
+// target's scanner outputs with, as the Ninja generator writes it
+// (cmNinjaTargetGenerator::WriteTargetDependInfo).
+//
+// `linkedTargetDirs` are the directories holding the module maps of the
+// targets whose modules this target's compiles may import, and
+// `nativeTargetDir`, for a BMI-only target CMake synthesized from a target of
+// this project, that target's (see ReprobuildCxxModuleCollation).
+// `compileOutputs` maps each source the target compiles to the file its
+// compile writes, the `-o` its scan is given too: the scanner names that file
+// as the primary output, so the collation's entries are keyed by it. The C++
+// module entries say which sources provide the module of a CXX_MODULES file
+// set, with its visibility, and which compiles write only a BMI. BMI
+// installation and module metadata for exports are not generated, so
+// `bmi-installation` and `exports` stay empty.
 bool ReprobuildWriteTargetDependInfo(
   std::string const& path, cmGeneratorTarget* gt, cmLocalGenerator* lg,
   std::string const& lang, std::string const& config,
-  std::map<std::string, cmSourceFile const*> const& cxxModuleSources)
+  std::vector<std::string> const& linkedTargetDirs,
+  std::string const& nativeTargetDir,
+  std::map<cmSourceFile const*, std::string> const& compileOutputs)
 {
-  cmSystemTools::MakeDirectory(cmSystemTools::GetFilenamePath(path));
-  cmsys::ofstream out(path.c_str());
-  if (!out) {
-    return false;
-  }
   cmMakefile const* mf = lg->GetMakefile();
+  Json::Value tdi(Json::objectValue);
+  tdi["language"] = lang;
+  tdi["compiler-id"] =
+    mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_COMPILER_ID"));
+  tdi["compiler-simulate-id"] =
+    mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_SIMULATE_ID"));
+  tdi["compiler-frontend-variant"] = mf->GetSafeDefinition(
+    cmStrCat("CMAKE_", lang, "_COMPILER_FRONTEND_VARIANT"));
   std::string moduleDir;
   if (lang == "Fortran") {
     moduleDir = gt->GetFortranModuleDirectory(mf->GetHomeOutputDirectory());
@@ -2414,83 +2440,379 @@ bool ReprobuildWriteTargetDependInfo(
   if (moduleDir.empty()) {
     moduleDir = mf->GetCurrentBinaryDirectory();
   }
-  out << "{\n"
-      << "  \"language\": " << ReprobuildJsonEscape(lang) << ",\n"
-      << "  \"compiler-id\": "
-      << ReprobuildJsonEscape(
-           mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_COMPILER_ID")))
-      << ",\n"
-      << "  \"compiler-simulate-id\": "
-      << ReprobuildJsonEscape(
-           mf->GetSafeDefinition(cmStrCat("CMAKE_", lang, "_SIMULATE_ID")))
-      << ",\n"
-      << "  \"compiler-frontend-variant\": "
-      << ReprobuildJsonEscape(mf->GetSafeDefinition(
-           cmStrCat("CMAKE_", lang, "_COMPILER_FRONTEND_VARIANT")))
-      << ",\n"
-      << "  \"module-dir\": " << ReprobuildJsonEscape(moduleDir) << ",\n";
+  tdi["module-dir"] = moduleDir;
   if (lang == "Fortran") {
-    out << "  \"submodule-sep\": "
-        << ReprobuildJsonEscape(
-             mf->GetSafeDefinition("CMAKE_Fortran_SUBMODULE_SEP"))
-        << ",\n"
-        << "  \"submodule-ext\": "
-        << ReprobuildJsonEscape(
-             mf->GetSafeDefinition("CMAKE_Fortran_SUBMODULE_EXT"))
-        << ",\n";
+    tdi["submodule-sep"] =
+      mf->GetSafeDefinition("CMAKE_Fortran_SUBMODULE_SEP");
+    tdi["submodule-ext"] =
+      mf->GetSafeDefinition("CMAKE_Fortran_SUBMODULE_EXT");
   }
-  out << "  \"dir-cur-bld\": "
-      << ReprobuildJsonEscape(mf->GetCurrentBinaryDirectory()) << ",\n"
-      << "  \"dir-cur-src\": "
-      << ReprobuildJsonEscape(mf->GetCurrentSourceDirectory()) << ",\n"
-      << "  \"dir-top-bld\": "
-      << ReprobuildJsonEscape(mf->GetHomeOutputDirectory()) << ",\n"
-      << "  \"dir-top-src\": " << ReprobuildJsonEscape(mf->GetHomeDirectory())
-      << ",\n"
-      << "  \"include-dirs\": [";
+  tdi["dir-cur-bld"] = mf->GetCurrentBinaryDirectory();
+  tdi["dir-cur-src"] = mf->GetCurrentSourceDirectory();
+  tdi["dir-top-bld"] = mf->GetHomeOutputDirectory();
+  tdi["dir-top-src"] = mf->GetHomeDirectory();
+  Json::Value& includeDirs = tdi["include-dirs"] = Json::arrayValue;
   std::vector<std::string> includes;
   lg->GetIncludeDirectories(includes, gt, lang, config);
-  char const* sep = "";
   for (std::string const& include : includes) {
-    out << sep << ReprobuildJsonEscape(include);
-    sep = ", ";
+    includeDirs.append(include);
   }
-  out << "],\n"
-      << "  \"linked-target-dirs\": [],\n"
-      << "  \"forward-modules-from-target-dirs\": [],\n";
+  Json::Value& linkedDirs = tdi["linked-target-dirs"] = Json::arrayValue;
+  for (std::string const& dir : linkedTargetDirs) {
+    linkedDirs.append(dir);
+  }
+  tdi["forward-modules-from-target-dirs"] = Json::arrayValue;
+  if (!nativeTargetDir.empty()) {
+    tdi["native-target-dir"] = nativeTargetDir;
+  }
   if (lang == "CXX") {
-    out << "  \"bmi-installation\": null,\n"
-        << "  \"exports\": [],\n"
-        << "  \"sources\": {},\n"
-        << "  \"cxx-modules\": {";
-    sep = "";
-    for (auto const& item : cxxModuleSources) {
-      cmSourceFile const* source = item.second;
-      cmGeneratorFileSet const* fs = gt->GetFileSetForSource(config, source);
-      out << sep << "\n    " << ReprobuildJsonEscape(item.first) << ": {\n"
-          << "      \"bmi-only\": false,\n"
-          << "      \"compile-features\": [\"cxx_std_20\"],\n"
-          << "      \"compile-options\": [],\n"
-          << "      \"definitions\": [],\n"
-          << "      \"destination\": null,\n"
-          << "      \"include-directories\": [],\n"
-          << "      \"name\": "
-          << ReprobuildJsonEscape(fs ? fs->GetName() : "modules") << ",\n"
-          << "      \"relative-directory\": \"\",\n"
-          << "      \"source\": "
-          << ReprobuildJsonEscape(source->GetFullPath()) << ",\n"
-          << "      \"type\": \"CXX_MODULES\",\n"
-          << "      \"visibility\": \"PRIVATE\"\n"
-          << "    }";
-      sep = ",";
-    }
-    out << "\n  }\n";
+    auto const outputFor = [&compileOutputs](cmSourceFile const* source,
+                                             std::string const&) {
+      auto const it = compileOutputs.find(source);
+      return it != compileOutputs.end() ? it->second : std::string();
+    };
+    cmDyndepGeneratorCallbacks callbacks;
+    callbacks.ObjectFilePath = outputFor;
+    callbacks.BmiFilePath = outputFor;
+    Json::Value collation(Json::objectValue);
+    cmDyndepCollation::AddCollationInformation(collation, gt, config,
+                                               callbacks);
+    tdi["sources"] = collation["sources"];
+    tdi["cxx-modules"] = collation["cxx-modules"];
   } else {
-    out << "  \"cxx-modules\": {},\n"
-        << "  \"sources\": {}\n";
+    tdi["sources"] = Json::objectValue;
+    tdi["cxx-modules"] = Json::objectValue;
   }
-  out << "}\n";
-  return true;
+  tdi["bmi-installation"] = Json::nullValue;
+  tdi["exports"] = Json::arrayValue;
+
+  cmSystemTools::MakeDirectory(cmSystemTools::GetFilenamePath(path));
+  cmsys::ofstream out(path.c_str());
+  if (!out) {
+    return false;
+  }
+  out << tdi;
+  return static_cast<bool>(out);
+}
+
+// Where `cmake -E cmake_ninja_dyndep` writes a target's dyndep file. It
+// writes the target's collated module map beside it, as `<lang>Modules.json`,
+// and the targets that import the target's modules read that map from the
+// directory they name in their `linked-target-dirs`. The file is therefore
+// one per target: it lies in the target's support directory, where the
+// Ninja generator puts it.
+std::string ReprobuildDyndepCollationPath(std::string const& binaryDir,
+                                          cmGeneratorTarget const* gt,
+                                          std::string const& lang,
+                                          std::string const& config,
+                                          bool multiConfig)
+{
+  return ReprobuildConfigFullPath(
+    binaryDir, cmStrCat(gt->GetSupportDirectory(), "/", lang, ".dd"), config,
+    multiConfig);
+}
+
+std::string ReprobuildCollatedModuleMapPath(std::string const& ddRel,
+                                            std::string const& lang)
+{
+  return cmStrCat(cmSystemTools::GetFilenamePath(ddRel), "/", lang,
+                  "Modules.json");
+}
+
+// The file a BMI-only compile writes, named as the Ninja generator names it
+// (cmNinjaTargetGenerator::GetBmiFilePath): in the target's object
+// directory, after the module the source provides when the target's
+// IMPORTED_CXX_MODULES_<CONFIG> lists it, and after the source's path
+// otherwise.
+std::string ReprobuildBmiOnlyOutputPath(std::string const& binaryDir,
+                                        cmGeneratorTarget const* gt,
+                                        cmSourceFile const* source,
+                                        std::string const& config,
+                                        bool multiConfig)
+{
+  ImportedCxxModuleLookup lookup;
+  lookup.Initialize(gt->GetSafeProperty(
+    cmStrCat("IMPORTED_CXX_MODULES_", cmSystemTools::UpperCase(config))));
+  return ReprobuildConfigFullPath(
+    binaryDir,
+    cmStrCat(gt->GetObjectDirectory(config),
+             lookup.BmiNameForSource(source->GetFullPath())),
+    config, multiConfig);
+}
+
+// A compile whose C++ source is scanned for module dependencies, as the
+// target loop of cmGlobalReprobuildGenerator::Generate emits it: the source,
+// the file the compile writes (an object, or the BMI of a BMI-only source),
+// the scanner output beside that file, the compile's action, and whether the
+// source is in a CXX_MODULES file set. Only such a source can provide a
+// module that another target imports.
+struct ReprobuildCxxScannedCompile
+{
+  std::string SourcePath;
+  std::string OutputRel;
+  std::string DdiRel;
+  std::string ActionId;
+  bool InModuleFileSet = false;
+};
+
+std::vector<ReprobuildCxxScannedCompile> ReprobuildCxxScannedCompiles(
+  std::string const& binaryDir, cmGeneratorTarget* gt,
+  std::string const& config, std::string const& configSuffix, bool multiConfig)
+{
+  std::vector<ReprobuildCxxScannedCompile> compiles;
+  auto const add = [&](cmSourceFile const* source, std::string outputRel) {
+    ReprobuildCxxScannedCompile compile;
+    compile.SourcePath = source->GetFullPath();
+    compile.DdiRel = cmStrCat(outputRel, ".ddi");
+    compile.ActionId = ReprobuildSafeId(
+      cmStrCat("compile-", gt->GetName(), "-", outputRel, configSuffix));
+    cmGeneratorFileSet const* fs = gt->GetFileSetForSource(config, source);
+    compile.InModuleFileSet =
+      fs && fs->GetType() == cm::FileSetMetadata::CXX_MODULES;
+    compile.OutputRel = std::move(outputRel);
+    compiles.push_back(std::move(compile));
+  };
+  std::vector<cmSourceFile const*> sources;
+  gt->GetObjectSources(sources, config);
+  for (cmSourceFile const* source : sources) {
+    if (source->GetLanguage() == "CXX" &&
+        gt->NeedDyndepForSource("CXX", config, source)) {
+      add(source,
+          ReprobuildConfigFullPath(binaryDir,
+                                   cmStrCat(gt->GetObjectDirectory(config),
+                                            gt->GetObjectName(source)),
+                                   config, multiConfig));
+    }
+  }
+  std::vector<cmSourceFile const*> bmiOnlySources;
+  gt->GetCxxModuleSources(bmiOnlySources, config);
+  for (cmSourceFile const* source : bmiOnlySources) {
+    add(
+      source,
+      ReprobuildBmiOnlyOutputPath(binaryDir, gt, source, config, multiConfig));
+  }
+  return compiles;
+}
+
+// The targets whose C++ modules a target's compiles may import: the targets
+// in its link closure that have C++ module sources, each replaced by the
+// BMI-only target CMake synthesized for the importer where there is one, as
+// cmCommonTargetGenerator::GetLinkedTargetDirectories selects them for the
+// Ninja generator's collation.
+std::vector<cmGeneratorTarget*> ReprobuildLinkedCxxModuleTargets(
+  cmGlobalGenerator const* gg, cmGeneratorTarget const* gt,
+  std::string const& config)
+{
+  std::vector<cmGeneratorTarget*> linked;
+  cmComputeLinkInformation* cli = gt->GetLinkInformation(config);
+  if (!cli) {
+    return linked;
+  }
+  auto const findSyntheticTarget =
+    [gt,
+     &config](cmGeneratorTarget const* linkee) -> cmGeneratorTarget const* {
+    auto const& synthDeps = gt->GetSyntheticDeps(config);
+    auto const it = synthDeps.find(linkee);
+    if (it != synthDeps.end() && !it->second.empty()) {
+      return it->second.front();
+    }
+    // A target linked through another one may have its BMI-only target
+    // among the synthetic dependencies of that one's.
+    std::vector<cmGeneratorTarget const*> pending;
+    std::set<cmGeneratorTarget const*> visited;
+    for (auto const& dep : synthDeps) {
+      for (cmGeneratorTarget const* synth : dep.second) {
+        if (synth && visited.insert(synth).second) {
+          pending.push_back(synth);
+        }
+      }
+    }
+    while (!pending.empty()) {
+      cmGeneratorTarget const* current = pending.back();
+      pending.pop_back();
+      auto const& transitive = current->GetSyntheticDeps(config);
+      auto const found = transitive.find(linkee);
+      if (found != transitive.end() && !found->second.empty()) {
+        return found->second.front();
+      }
+      for (auto const& entry : transitive) {
+        for (cmGeneratorTarget const* synth : entry.second) {
+          if (synth && visited.insert(synth).second) {
+            pending.push_back(synth);
+          }
+        }
+      }
+    }
+    return nullptr;
+  };
+  std::set<cmGeneratorTarget const*> emitted;
+  auto const addLinkedTarget = [&](cmGeneratorTarget const* linkee) {
+    if (!linkee) {
+      return;
+    }
+    cmGeneratorTarget const* mapped = linkee;
+    if (cmGeneratorTarget const* synth = findSyntheticTarget(linkee)) {
+      mapped = synth;
+    }
+    if (!mapped->IsImported() &&
+        // A target built after this one, in a cycle of static libraries,
+        // provides nothing this one can import.
+        gg->TargetOrderIndexLess(mapped, gt) &&
+        (mapped->GetType() != cmStateEnums::INTERFACE_LIBRARY ||
+         mapped->IsSynthetic()) &&
+        mapped->HaveCxx20ModuleSources() && emitted.insert(mapped).second) {
+      linked.push_back(const_cast<cmGeneratorTarget*>(mapped));
+    }
+  };
+  for (cmComputeLinkInformation::Item const& item : cli->GetItems()) {
+    addLinkedTarget(item.Target);
+  }
+  for (cmGeneratorTarget const* target : cli->GetExternalObjectTargets()) {
+    addLinkedTarget(target);
+  }
+  return linked;
+}
+
+// How a target's C++ module collation reaches the modules of other targets.
+//
+// `cmake -E cmake_ninja_dyndep` reads the module map of each target named in
+// `LinkedTargetDirs` (and, for a BMI-only target CMake synthesized from a
+// target of this project, the map of that target, `NativeTargetDir`), so the
+// collation depends on the collations that write them (`CollationDeps`,
+// `CollationInputs`). The fragment converter resolves each module a scanned
+// source imports to the compile that writes its BMI, among the scanner
+// outputs it is given: it is given, beside the target's own, those of the
+// compiles that may provide a module to the target or to a provider of one
+// (`ImportableCompiles`, the CXX_MODULES sources of the linked targets and
+// of theirs), one compile per source, since it rejects two providers of a
+// module. A compile that imports from a linked target reads a BMI an action
+// of that target writes; the BMI-producing compiles of the linked targets
+// (`ProviderCompileIds`) are therefore dependencies of the target's scanned
+// compiles, as the Ninja generator orders a target's compiles after the
+// BMI-only targets it links, and the dependencies the fragment adds then
+// name actions of the selected graph.
+struct ReprobuildCxxModuleCollation
+{
+  std::vector<std::string> LinkedTargetDirs;
+  std::string NativeTargetDir;
+  std::vector<std::string> CollationDeps;
+  std::vector<std::string> CollationInputs;
+  std::vector<std::string> ProviderCompileIds;
+  std::vector<ReprobuildCxxScannedCompile> ImportableCompiles;
+};
+
+ReprobuildCxxModuleCollation ReprobuildCxxModuleCollationFor(
+  cmGlobalGenerator const* gg, std::string const& binaryDir,
+  cmGeneratorTarget* gt, std::string const& config,
+  std::string const& configSuffix, bool multiConfig)
+{
+  ReprobuildCxxModuleCollation collation;
+  std::string const lang = "CXX";
+  auto const scannedCompiles = [&](cmGeneratorTarget* target) {
+    return ReprobuildCxxScannedCompiles(binaryDir, target, config,
+                                        configSuffix, multiConfig);
+  };
+  // A target with no scanned compile has no collation and no module map; the
+  // targets the Reprobuild generator emits a collation for are the others.
+  auto const addCollationOf = [&](cmGeneratorTarget const* target) {
+    std::string const ddRel = ReprobuildDyndepCollationPath(
+      binaryDir, target, lang, config, multiConfig);
+    ReprobuildAppendUnique(
+      collation.CollationDeps,
+      ReprobuildSafeId(
+        cmStrCat("dyndep-", target->GetName(), "-", lang, configSuffix)));
+    ReprobuildAppendUnique(collation.CollationInputs,
+                           ReprobuildCollatedModuleMapPath(ddRel, lang));
+    return cmStrCat(binaryDir, "/", cmSystemTools::GetFilenamePath(ddRel));
+  };
+
+  // CMake synthesizes a BMI-only target of a module library for each target
+  // that imports from it (and for each of those that links it again), so
+  // several of the targets reached here may compile the same module source.
+  // The compile the converter is given for a source is the one the module
+  // map `cmake -E cmake_ninja_dyndep` collates names: the target's own, else
+  // the last linked target's, as a later linked target's module map entry
+  // replaces an earlier one's. A source no linked target compiles is taken
+  // from the first target that compiles it among those the linked targets
+  // link; the converter needs it only to resolve their own imports.
+  std::set<std::string> ownSources;
+  for (ReprobuildCxxScannedCompile const& compile : scannedCompiles(gt)) {
+    ownSources.insert(compile.SourcePath);
+  }
+  std::map<std::string, std::size_t> importableBySource;
+  auto const addImportable = [&](ReprobuildCxxScannedCompile compile,
+                                 bool replaceEarlier) {
+    if (!compile.InModuleFileSet || ownSources.count(compile.SourcePath)) {
+      return;
+    }
+    auto const found = importableBySource.find(compile.SourcePath);
+    if (found == importableBySource.end()) {
+      importableBySource.emplace(compile.SourcePath,
+                                 collation.ImportableCompiles.size());
+      collation.ImportableCompiles.push_back(std::move(compile));
+    } else if (replaceEarlier) {
+      collation.ImportableCompiles[found->second] = std::move(compile);
+    }
+  };
+
+  std::set<cmGeneratorTarget const*> visited = { gt };
+  std::deque<cmGeneratorTarget*> pending;
+  for (cmGeneratorTarget* linked :
+       ReprobuildLinkedCxxModuleTargets(gg, gt, config)) {
+    std::vector<ReprobuildCxxScannedCompile> compiles =
+      scannedCompiles(linked);
+    if (compiles.empty()) {
+      continue;
+    }
+    collation.LinkedTargetDirs.push_back(addCollationOf(linked));
+    for (ReprobuildCxxScannedCompile& compile : compiles) {
+      if (compile.InModuleFileSet) {
+        ReprobuildAppendUnique(collation.ProviderCompileIds, compile.ActionId);
+      }
+      addImportable(std::move(compile), true);
+    }
+    if (visited.insert(linked).second) {
+      pending.push_back(linked);
+    }
+  }
+  while (!pending.empty()) {
+    cmGeneratorTarget* current = pending.front();
+    pending.pop_front();
+    for (cmGeneratorTarget* next :
+         ReprobuildLinkedCxxModuleTargets(gg, current, config)) {
+      if (!visited.insert(next).second) {
+        continue;
+      }
+      std::vector<ReprobuildCxxScannedCompile> compiles =
+        scannedCompiles(next);
+      if (compiles.empty()) {
+        continue;
+      }
+      for (ReprobuildCxxScannedCompile& compile : compiles) {
+        addImportable(std::move(compile), false);
+      }
+      pending.push_back(next);
+    }
+  }
+  for (ReprobuildCxxScannedCompile const& compile :
+       collation.ImportableCompiles) {
+    ReprobuildAppendUnique(collation.CollationInputs, compile.DdiRel);
+  }
+
+  // The target CMake synthesized this one from may itself be a BMI-only
+  // target, which the Reprobuild generator collates too.
+  if (gt->IsSynthetic()) {
+    cmGeneratorTarget* native =
+      gt->GetLocalGenerator()->FindGeneratorTargetToUse(
+        gt->Target->GetTemplateName());
+    if (native && !native->IsImported() &&
+        (native->GetType() != cmStateEnums::INTERFACE_LIBRARY ||
+         (native->IsSynthetic() && native->HaveCxx20ModuleSources())) &&
+        !scannedCompiles(native).empty()) {
+      collation.NativeTargetDir = addCollationOf(native);
+    }
+  }
+  return collation;
 }
 
 struct ReprobuildAction
@@ -3982,7 +4304,12 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
       for (auto const& gtPtr : lg->GetGeneratorTargets()) {
         cmGeneratorTarget* gt = gtPtr.get();
         auto const type = gt->GetType();
-        if (type == cmStateEnums::INTERFACE_LIBRARY ||
+        // An INTERFACE library builds nothing, except the BMI-only target
+        // CMake synthesizes for each target that imports C++ modules from a
+        // target it links: that one compiles the BMIs the importer reads.
+        bool const isBmiOnlyTarget = type == cmStateEnums::INTERFACE_LIBRARY &&
+          gt->IsSynthetic() && gt->HaveCxx20ModuleSources();
+        if ((type == cmStateEnums::INTERFACE_LIBRARY && !isBmiOnlyTarget) ||
             type == cmStateEnums::GLOBAL_TARGET ||
             type == cmStateEnums::UNKNOWN_LIBRARY) {
           continue;
@@ -4119,7 +4446,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             type != cmStateEnums::STATIC_LIBRARY &&
             type != cmStateEnums::SHARED_LIBRARY &&
             type != cmStateEnums::MODULE_LIBRARY &&
-            type != cmStateEnums::OBJECT_LIBRARY) {
+            type != cmStateEnums::OBJECT_LIBRARY && !isBmiOnlyTarget) {
           this->GetCMakeInstance()->IssueMessage(
             MessageType::FATAL_ERROR,
             cmStrCat("The Reprobuild generator M4 slice supports executable, "
@@ -4170,7 +4497,9 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
         target.IsCrossConfig = configPair.IsCrossConfig;
         target.Var =
           ReprobuildNimIdent("target", nextTargetVar++, target.Name);
-        target.IncludeInAll = !configPair.IsCrossConfig &&
+        // A BMI-only target is built for the targets that import from it,
+        // whose compiles depend on its actions.
+        target.IncludeInAll = !configPair.IsCrossConfig && !isBmiOnlyTarget &&
           !gt->GetPropertyAsBool("EXCLUDE_FROM_ALL");
         target.HcrEnabled = ReprobuildTargetHcrEnabled(gt, lg->GetMakefile());
         if (target.HcrEnabled) {
@@ -4423,7 +4752,11 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
 
         std::vector<cmSourceFile const*> sources;
         gt->GetObjectSources(sources, config);
-        if (sources.empty()) {
+        // The C++ module sources whose compile writes only a BMI: those of a
+        // BMI-only target (cmGeneratorTarget::GetCxxModuleSources).
+        std::vector<cmSourceFile const*> bmiOnlySources;
+        gt->GetCxxModuleSources(bmiOnlySources, config);
+        if (sources.empty() && bmiOnlySources.empty()) {
           this->GetCMakeInstance()->IssueMessage(
             MessageType::FATAL_ERROR,
             cmStrCat("The Reprobuild generator M4 slice requires normal "
@@ -4472,8 +4805,9 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
         std::map<std::string, std::vector<std::pair<std::string, std::string>>>
           dyndepActionMaps;
         std::map<std::string, std::vector<std::string>> dyndepScanActions;
-        std::map<std::string, std::map<std::string, cmSourceFile const*>>
-          dyndepCxxModuleSources;
+        // The file each compile writes, by source (see
+        // ReprobuildWriteTargetDependInfo).
+        std::map<cmSourceFile const*, std::string> compileOutputRels;
         std::vector<std::string> linkObjects;
         std::vector<cmSourceFile const*> swiftSources;
         std::vector<std::string> swiftObjectRels;
@@ -4633,10 +4967,27 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             swiftCompile.Args);
           target.CompileActions.push_back(std::move(swiftCompile));
         }
+        std::vector<std::pair<cmSourceFile const*, bool>> compiledSources;
         for (cmSourceFile const* source : sources) {
+          compiledSources.emplace_back(source, false);
+        }
+        for (cmSourceFile const* source : bmiOnlySources) {
+          compiledSources.emplace_back(source, true);
+        }
+        for (auto const& compiledSource : compiledSources) {
+          cmSourceFile const* source = compiledSource.first;
+          bool const bmiOnly = compiledSource.second;
           std::string const lang = source->GetLanguage();
           if (lang == "Swift") {
             continue;
+          }
+          if (bmiOnly && lang != "CXX") {
+            this->GetCMakeInstance()->IssueMessage(
+              MessageType::FATAL_ERROR,
+              cmStrCat("The C++ module source '", source->GetFullPath(),
+                       "' of target '", gt->GetName(), "' is a '", lang,
+                       "' source; a BMI-only compile needs a CXX source."));
+            return;
           }
           if (target.HcrEnabled && lang != "C" && lang != "CXX") {
             this->GetCMakeInstance()->IssueMessage(
@@ -4685,12 +5036,21 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             return;
           }
 
-          std::string const objFull = cmStrCat(gt->GetObjectDirectory(config),
-                                               gt->GetObjectName(source));
-          std::string const objRel =
-            ReprobuildConfigFullPath(binaryDir, objFull, config, multiConfig);
+          // The compile of a BMI-only source writes the BMI, which nothing
+          // links.
+          std::string const objRel = bmiOnly
+            ? ReprobuildBmiOnlyOutputPath(binaryDir, gt, source, config,
+                                          multiConfig)
+            : ReprobuildConfigFullPath(binaryDir,
+                                       cmStrCat(gt->GetObjectDirectory(config),
+                                                gt->GetObjectName(source)),
+                                       config, multiConfig);
           std::string const depRel = cmStrCat(objRel, ".d");
-          if (!source->IsPchSource() || mf->IsOn("CMAKE_LINK_PCH")) {
+          compileOutputRels[source] = objRel;
+          bool const scansCxxModules = lang == "CXX" &&
+            (bmiOnly || gt->NeedDyndepForSource(lang, config, source));
+          if (!bmiOnly &&
+              (!source->IsPchSource() || mf->IsOn("CMAKE_LINK_PCH"))) {
             linkObjects.push_back(objRel);
           }
           ReprobuildAppendCleanFile(cleanFiles, binaryDir, objRel);
@@ -4985,9 +5345,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
               ReprobuildAppendParsed(
                 args, mf->GetSafeDefinition("_CMAKE_CUDA_RDC_FLAG"));
             }
-            bool const needCxxDyndep =
-              lang == "CXX" && gt->NeedDyndepForSource(lang, config, source);
-            if (needCxxDyndep) {
+            if (scansCxxModules) {
               std::string const ddiRel = cmStrCat(objRel, ".ddi");
               std::string const scanDepRel = cmStrCat(ddiRel, ".d");
               ReprobuildAction scan;
@@ -5051,12 +5409,6 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                 { objRel,
                   ReprobuildSafeId(cmStrCat("compile-", gt->GetName(), "-",
                                             objRel, configSuffix)) });
-              if (cmGeneratorFileSet const* fs =
-                    gt->GetFileSetForSource(config, source)) {
-                if (fs->GetType() == cm::FileSetMetadata::CXX_MODULES) {
-                  dyndepCxxModuleSources[lang][objRel] = source;
-                }
-              }
               target.CustomActions.push_back(std::move(scan));
               std::string modmapFlag =
                 mf->GetSafeDefinition("CMAKE_CXX_MODULE_MAP_FLAG");
@@ -5078,10 +5430,49 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
                          "dependency evidence."));
               return;
             }
-            args.push_back("-o");
-            args.push_back(objRel);
-            args.push_back("-c");
-            args.push_back(sourceArg);
+            if (bmiOnly) {
+              // The rest of the compiler's BMI-only rule, after its flags:
+              // `-o <OBJECT> --precompile <SOURCE>` for Clang
+              // (Compiler/Clang-CXX.cmake).
+              std::string bmiRule =
+                mf->GetSafeDefinition("CMAKE_CXX_COMPILE_BMI");
+              std::string::size_type const flagsAt = bmiRule.find("<FLAGS>");
+              if (flagsAt == std::string::npos) {
+                this->GetCMakeInstance()->IssueMessage(
+                  MessageType::FATAL_ERROR,
+                  cmStrCat("The Reprobuild generator compiles the BMI of "
+                           "C++ module source '",
+                           source->GetFullPath(), "' for target '",
+                           gt->GetName(),
+                           "' with CMAKE_CXX_COMPILE_BMI, which the CXX "
+                           "compiler does not define with <FLAGS>."));
+                return;
+              }
+              std::vector<std::string> bmiTail;
+              ReprobuildAppendParsed(bmiTail, bmiRule.substr(flagsAt + 7));
+              for (std::string& arg : bmiTail) {
+                std::string other = arg;
+                cmSystemTools::ReplaceString(other, "<OBJECT>", "");
+                cmSystemTools::ReplaceString(other, "<SOURCE>", "");
+                if (other.find('<') != std::string::npos) {
+                  this->GetCMakeInstance()->IssueMessage(
+                    MessageType::FATAL_ERROR,
+                    cmStrCat("The Reprobuild generator cannot spell the "
+                             "CMAKE_CXX_COMPILE_BMI rule '",
+                             bmiRule, "' for target '", gt->GetName(), "': '",
+                             arg, "' follows <FLAGS>."));
+                  return;
+                }
+                cmSystemTools::ReplaceString(arg, "<OBJECT>", objRel);
+                cmSystemTools::ReplaceString(arg, "<SOURCE>", sourceArg);
+              }
+              cm::append(args, bmiTail);
+            } else {
+              args.push_back("-o");
+              args.push_back(objRel);
+              args.push_back("-c");
+              args.push_back(sourceArg);
+            }
           }
 
           ReprobuildAction action;
@@ -5210,10 +5601,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
               ReprobuildAppendUnique(action.Outputs, depRel);
             }
           }
-          if (declareOutputs &&
-              (lang == "Fortran" ||
-               (lang == "CXX" &&
-                gt->NeedDyndepForSource(lang, config, source)))) {
+          if (declareOutputs && (lang == "Fortran" || scansCxxModules)) {
             action.DynamicDepsFile = cmStrCat("CMakeFiles/reprobuild/dyndep/",
                                               target.Var, "-", lang, ".rbdyn");
             if (lang == "CXX") {
@@ -5287,13 +5675,32 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             cmStrCat("CMakeFiles/reprobuild/dyndep/", target.Var, "-", lang);
           std::string const tdiRel = cmStrCat(stem, "DependInfo.json");
           std::string const mapRel = cmStrCat(stem, ".map");
-          std::string const ddRel = cmStrCat(stem, ".dd");
+          std::string const ddRel = ReprobuildDyndepCollationPath(
+            binaryDir, gt, lang, config, multiConfig);
+          std::string const moduleMapRel =
+            ReprobuildCollatedModuleMapPath(ddRel, lang);
           std::string const fragmentRel = cmStrCat(stem, ".rbdyn");
+          cmSystemTools::MakeDirectory(
+            cmStrCat(binaryDir, "/", cmSystemTools::GetFilenamePath(ddRel)));
+          ReprobuildCxxModuleCollation collation;
+          if (lang == "CXX") {
+            collation = ReprobuildCxxModuleCollationFor(
+              this, binaryDir, gt, config, configSuffix, multiConfig);
+          }
+          std::vector<std::pair<std::string, std::string>> actionMap =
+            dyndepActionMaps[lang];
+          std::vector<std::string> converterDdis = ddis;
+          for (ReprobuildCxxScannedCompile const& compile :
+               collation.ImportableCompiles) {
+            actionMap.emplace_back(compile.OutputRel, compile.ActionId);
+            converterDdis.push_back(compile.DdiRel);
+          }
           if (!ReprobuildWriteTargetDependInfo(
                 cmStrCat(binaryDir, "/", tdiRel), gt, lg.get(), lang, config,
-                dyndepCxxModuleSources[lang]) ||
+                collation.LinkedTargetDirs, collation.NativeTargetDir,
+                compileOutputRels) ||
               !ReprobuildWriteDyndepActionMap(cmStrCat(binaryDir, "/", mapRel),
-                                              dyndepActionMaps[lang])) {
+                                              actionMap)) {
             this->GetCMakeInstance()->IssueMessage(
               MessageType::FATAL_ERROR,
               cmStrCat("Could not write Reprobuild ", lang,
@@ -5309,13 +5716,17 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
           dyndep.ToolId =
             ReprobuildSafeId(cmStrCat("reprobuild-cmake-", dyndep.Var));
           dyndep.Deps = dyndepScanActions[lang];
+          for (std::string const& dep : collation.CollationDeps) {
+            ReprobuildAppendUnique(dyndep.Deps, dep);
+          }
           dyndep.Inputs = ddis;
           dyndep.Inputs.push_back(tdiRel);
           dyndep.Inputs.push_back(mapRel);
+          for (std::string const& input : collation.CollationInputs) {
+            ReprobuildAppendUnique(dyndep.Inputs, input);
+          }
           if (declareOutputs) {
-            dyndep.Outputs = { ddRel, fragmentRel,
-                               cmStrCat(cmSystemTools::GetFilenamePath(ddRel),
-                                        "/", lang, "Modules.json") };
+            dyndep.Outputs = { ddRel, fragmentRel, moduleMapRel };
             if (lang == "CXX") {
               for (auto const& mapEntry : dyndepActionMaps[lang]) {
                 dyndep.Outputs.push_back(cmStrCat(mapEntry.first, ".modmap"));
@@ -5369,7 +5780,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
               ReprobuildShellSingleQuote(fragmentConverter), " --out ",
               ReprobuildShellSingleQuote(fragmentRel), " --map ",
               ReprobuildShellSingleQuote(mapRel));
-            for (std::string const& ddi : ddis) {
+            for (std::string const& ddi : converterDdis) {
               fragmentCommand += " ";
               fragmentCommand += ReprobuildShellSingleQuote(ddi);
             }
@@ -5389,6 +5800,10 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
           for (ReprobuildAction& compile : target.CompileActions) {
             if (compile.DynamicDepsFile == fragmentRel) {
               ReprobuildAppendUnique(compile.Deps, dyndep.Id);
+              for (std::string const& provider :
+                   collation.ProviderCompileIds) {
+                ReprobuildAppendUnique(compile.Deps, provider);
+              }
             }
           }
           target.CustomActions.push_back(std::move(dyndep));
@@ -5816,7 +6231,7 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
           }
         }
 
-        if (type == cmStateEnums::OBJECT_LIBRARY) {
+        if (type == cmStateEnums::OBJECT_LIBRARY || isBmiOnlyTarget) {
           buildTargets.push_back(std::move(target));
           continue;
         }
