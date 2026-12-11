@@ -12,7 +12,9 @@
 #
 # Before the fix, a compile action wrote and declared `<Var>-<n>.rsp` but
 # started the compiler with the full line it had copied before, so the
-# declared input was never read; a CUDA or Swift link did the same.
+# declared input was never read; a CUDA or Swift link did the same. A Swift
+# compile, and the action that emits a Swift module on its own, wrote no
+# response file at all: the rule was never applied to their lines.
 #
 # Defect record: reprobuild-pm
 # issues/2026-11-20-reprobuild-cmake-long-lines-bypass-their-response-file.md
@@ -29,7 +31,9 @@
 #   clang     clang and clang++ (GNU frontend): C and CXX compiles, a link.
 #   clang-cl  clang-cl (MSVC frontend): C compiles, Windows quoting.
 #   ispc      ispc compiles, linked by a C compiler.
-#   swift     a swiftc link.
+#   swift     swiftc compiles, which import the probe header as a Clang
+#             module, a module emitted by an action of its own
+#             (Swift_SEPARATE_MODULE_EMISSION), and a link.
 #   cuda      nvcc compiles (`--options-file <rsp>`), a compile whose
 #             line holds a double quote, which nvcc's options file cannot
 #             give it and which keeps its full line, and a CUDA link, which
@@ -123,7 +127,7 @@ function(configure_and_read)
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "configure failed: ${out}\n${err}")
   endif()
-  file(STRINGS "${binary}/reprobuild.nim" lines REGEX "buildAction\\(\"(compile|link)-")
+  file(STRINGS "${binary}/reprobuild.nim" lines REGEX "buildAction\\(\"(compile|emit-module|link)-")
   set(ids)
   foreach(line IN LISTS lines)
     if(line MATCHES "buildAction\\(\"([^\"]+)\", inlineExecCall\\(@(\\[.*\\])(, cwd = \"[^\"]*\")?\\), deps = @\\[[^]]*\\], inputs = @(\\[[^]]*\\]), outputs = ")
@@ -447,17 +451,38 @@ elseif(TEST_TOOLCHAIN STREQUAL "swift")
   find_program(test_basename NAMES basename REQUIRED)
   get_filename_component(coreutils_dir "${test_basename}" DIRECTORY)
   set(run_path "${swift_dir}" "${coreutils_dir}")
-  file(WRITE "${source}/main.swift" "print(7)\n")
+  # The probe header is a Clang module the Swift units import, found in the
+  # probe directory: a response file that loses the directory's name fails
+  # the compile ("no such module").
+  file(WRITE "${probe_dir}/module.modulemap"
+    "module Probe {\n  header \"probe.h\"\n  export *\n}\n")
+  file(WRITE "${source}/main.swift" "import Probe\nprint(PROBE_VALUE)\n")
+  file(WRITE "${source}/mod.swift"
+    "import Probe\npublic func probeValue() -> Int32 { return PROBE_VALUE }\n")
+  # `mod` emits its module by an action of its own, whose line is the
+  # compile's with `-emit-module`.
   write_project(Swift "${include_body}
 add_executable(app main.swift)
+target_include_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\")
 target_link_directories(app PRIVATE \${long_dirs} \"\${probe_dir}\")
+add_library(mod STATIC mod.swift)
+set_target_properties(mod PROPERTIES Swift_SEPARATE_MODULE_EMISSION ON)
+target_include_directories(mod PRIVATE \${long_dirs} \"\${probe_dir}\")
 ")
   configure_and_read(
     "-DCMAKE_Swift_COMPILER=${TEST_SWIFTC}" -DCMAKE_Swift_COMPILER_FORCED=TRUE
     -DCMAKE_Swift_COMPILER_ID=Apple -DCMAKE_Swift_COMPILER_VERSION=5.10)
+  # The compiles and the module emission run through the Swift tool
+  # profile, which starts swiftc with the arguments: `@<rsp>`.
+  expect_response_file(compile-app-Swift "" "@")
   run_action(compile-app-Swift PROGRAM "${TEST_SWIFTC}" PATH ${run_path})
   expect_response_file(link-app "${TEST_SWIFTC}" "@")
   run_action(link-app PATH ${run_path} CREATES app)
+  expect_response_file(emit-module-mod "" "@")
+  run_action(emit-module-mod PROGRAM "${TEST_SWIFTC}" PATH ${run_path}
+    CREATES mod.swiftmodule)
+  expect_response_file(compile-mod-Swift "" "@")
+  run_action(compile-mod-Swift PROGRAM "${TEST_SWIFTC}" PATH ${run_path})
 
 elseif(TEST_TOOLCHAIN STREQUAL "cuda")
   require(TEST_NVCC)

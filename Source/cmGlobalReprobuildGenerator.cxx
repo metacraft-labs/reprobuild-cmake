@@ -2557,6 +2557,32 @@ bool ReprobuildMoveLineToResponseFile(
   return true;
 }
 
+// The response-file rule of every action that runs the compiler of `lang`
+// with `action.Args` after it: a per-source compile, a Swift module's
+// compile, and the action that emits a Swift module on its own. A line too
+// long for the command line (its arguments, joined by spaces, pass 2048
+// characters) goes to a response file when the compiler reads one, and the
+// process is started with it (`@<rsp>`, nvcc's `--options-file <rsp>`). A
+// compiler that reads none, or whose reader cannot be given one of the
+// arguments as its command line gives it (nvcc: an argument holding `"`),
+// keeps its full line and declares no response file. Returns false when the
+// file cannot be written.
+bool ReprobuildPassLongCompileLineInResponseFile(ReprobuildAction& action,
+                                                 cmMakefile const* mf,
+                                                 std::string const& lang,
+                                                 std::string const& binaryDir,
+                                                 std::string& error)
+{
+  std::vector<std::string> const args = action.Args;
+  ReprobuildResponseFileReader const reader =
+    ReprobuildCompileResponseFileReader(mf, lang);
+  if (cmJoin(args, " ").size() <= 2048 || !reader.Carries(args)) {
+    return true;
+  }
+  return ReprobuildMoveLineToResponseFile(action, args, reader, binaryDir,
+                                          error);
+}
+
 struct ReprobuildHcrObject
 {
   std::string Source;
@@ -4585,6 +4611,13 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
             emitModule.CompileCommand = ReprobuildCompileDatabaseCommand(
               mf->GetSafeDefinition(ReprobuildCompilerVar("Swift")),
               emitModule.Args);
+            std::string emitModuleRspError;
+            if (!ReprobuildPassLongCompileLineInResponseFile(
+                  emitModule, mf, "Swift", binaryDir, emitModuleRspError)) {
+              this->GetCMakeInstance()->IssueMessage(MessageType::FATAL_ERROR,
+                                                     emitModuleRspError);
+              return;
+            }
             emitModuleActionId = emitModule.Id;
             target.CustomActions.push_back(std::move(emitModule));
           } else if (!swiftModuleRel.empty()) {
@@ -4631,6 +4664,13 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
           swiftCompile.CompileCommand = ReprobuildCompileDatabaseCommand(
             mf->GetSafeDefinition(ReprobuildCompilerVar("Swift")),
             swiftCompile.Args);
+          std::string swiftRspError;
+          if (!ReprobuildPassLongCompileLineInResponseFile(
+                swiftCompile, mf, "Swift", binaryDir, swiftRspError)) {
+            this->GetCMakeInstance()->IssueMessage(MessageType::FATAL_ERROR,
+                                                   swiftRspError);
+            return;
+          }
           target.CompileActions.push_back(std::move(swiftCompile));
         }
         for (cmSourceFile const* source : sources) {
@@ -5252,23 +5292,12 @@ void cmGlobalReprobuildGenerator::WriteProviderMetadata()
           action.CompileFile = sourceArg;
           action.CompileCommand = ReprobuildCompileDatabaseCommand(
             mf->GetSafeDefinition(ReprobuildCompilerVar(lang)), args);
-          // A line too long for the command line goes to a response file
-          // when the compiler reads one, and the process is started with it
-          // (`@<rsp>`, nvcc's `--options-file <rsp>`). A compiler that reads
-          // none, or whose reader cannot be given one of the arguments as
-          // its command line gives it (nvcc: an argument holding `"`), keeps
-          // its full line and declares no response file.
-          std::string const argsText = cmJoin(args, " ");
-          ReprobuildResponseFileReader const compileRsp =
-            ReprobuildCompileResponseFileReader(mf, lang);
-          if (argsText.size() > 2048 && compileRsp.Carries(args)) {
-            std::string rspError;
-            if (!ReprobuildMoveLineToResponseFile(action, args, compileRsp,
-                                                  binaryDir, rspError)) {
-              this->GetCMakeInstance()->IssueMessage(MessageType::FATAL_ERROR,
-                                                     rspError);
-              return;
-            }
+          std::string rspError;
+          if (!ReprobuildPassLongCompileLineInResponseFile(
+                action, mf, lang, binaryDir, rspError)) {
+            this->GetCMakeInstance()->IssueMessage(MessageType::FATAL_ERROR,
+                                                   rspError);
+            return;
           }
           if (target.HcrEnabled && (lang == "C" || lang == "CXX")) {
             target.HcrObjects.push_back(
