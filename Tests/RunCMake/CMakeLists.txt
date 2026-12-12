@@ -468,6 +468,18 @@ if(CMAKE_HOST_UNIX)
       -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/wrapped-compiler-declared-path
       -P ${_ReprobuildGeneratorTestDir}/wrapped-compiler-declared-path.cmake)
 endif()
+# The declared PATH holds the compiler of every enabled language, and what
+# that compiler runs when it is a wrapper, whether or not a target compiles
+# or links the language. POSIX hosts: the wrappers are `#!/bin/sh` scripts.
+if(CMAKE_HOST_UNIX)
+  add_test(NAME e2e_cmake_reprobuild_enabled_languages_declared_path
+    COMMAND ${CMAKE_CMAKE_COMMAND}
+      -DTEST_CMAKE=${CMAKE_CMAKE_COMMAND}
+      -DTEST_C_COMPILER=${CMAKE_C_COMPILER}
+      -DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+      -DTEST_BINARY_ROOT=${_ReprobuildGeneratorTestBin}/enabled-languages-declared-path
+      -P ${_ReprobuildGeneratorTestDir}/enabled-languages-declared-path.cmake)
+endif()
 # The HCR linkgraph action the generator writes runs with nothing but the
 # PATH it declares (ELF hosts: the evidence is read with nm and readelf).
 if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
