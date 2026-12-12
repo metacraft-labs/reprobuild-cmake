@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include <cm/optional>
+
 #include "cmBuildOptions.h"
 #include "cmGlobalUnixMakefileGenerator3.h"
 
@@ -77,6 +79,11 @@ public:
     cmBuildOptions buildOptions = cmBuildOptions(),
     std::vector<std::string> const& makeOptions = std::vector<std::string>(),
     BuildTryCompile isInTryCompile = BuildTryCompile::No) override;
+
+  // `repro build` exits 1 both when an action of the try_compile project
+  // fails and when it fails itself, so its output tells the two apart.
+  cm::optional<std::string> TryCompileBuildSystemFailure(
+    int result, std::string const& output) const override;
 
   void PrimeProviderMetadata();
 
