@@ -43,10 +43,13 @@
 # environment. Every failure is reported before the test fails.
 #
 # One stand-in: the compilers' identities are forced
-# (CMAKE_<LANG>_COMPILER_FORCED), because CMake's compiler checks run
-# try_compile through the Reprobuild generator, which needs a repro engine
-# this test does not run (as in wrapped-compiler-declared-path.cmake).
-# Identification is upstream CMake, not under test.
+# (CMAKE_<LANG>_COMPILER_FORCED). CMake identifies and checks a compiler by
+# running it with the caller's PATH, and these wrappers cannot run there:
+# the caller's PATH leaves their utilities' directories out, so that the
+# declaration cannot have taken them from it. The checks would also build
+# through the Reprobuild generator, which needs a repro engine or a native
+# make (as in wrapped-compiler-declared-path.cmake). Identification is
+# upstream CMake, not under test.
 cmake_minimum_required(VERSION 3.29)
 foreach(required IN ITEMS TEST_CMAKE TEST_BINARY_ROOT TEST_C_COMPILER
                           TEST_CXX_COMPILER)
