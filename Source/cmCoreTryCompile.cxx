@@ -1270,8 +1270,34 @@ cm::optional<cmTryCompileResult> cmCoreTryCompile::TryCompileCode(
     cmSystemTools::SetErrorOccurred();
   }
 
-  // set the result var to the return value to indicate success or failure
-  if (arguments.NoCache) {
+  // A build that failed for a reason of the build tool's own says nothing
+  // about what the project checks. Report it as an error and set no result,
+  // so a cached result cannot outlive the fault and the next configure
+  // runs the check again. The error stops processing, as a test project
+  // that fails to configure does: a check module that called try_compile()
+  // inside an if() block would otherwise go on to report and cache a
+  // negative result.
+  cm::optional<std::string> buildSystemFailure;
+  if (res != 0) {
+    buildSystemFailure =
+      this->Makefile->GetGlobalGenerator()->TryCompileBuildSystemFailure(
+        res, output);
+  }
+  if (buildSystemFailure) {
+    std::string diagnostic = *buildSystemFailure;
+    cmSystemTools::ReplaceString(diagnostic, "\n", "\n  ");
+    this->Makefile->IssueMessage(
+      MessageType::FATAL_ERROR,
+      cmStrCat("Failed to build the test project for ",
+               *arguments.CompileResultVariable,
+               ": the build tool failed for a reason of its own, not because "
+               "the project did not compile or link:\n  ",
+               diagnostic, '\n', *arguments.CompileResultVariable,
+               " is left unset, so the check runs again in the next "
+               "configure."));
+    cmSystemTools::SetFatalErrorOccurred();
+  } else if (arguments.NoCache) {
+    // set the result var to the return value to indicate success or failure
     this->Makefile->AddDefinition(*arguments.CompileResultVariable,
                                   (res == 0 ? "TRUE" : "FALSE"));
   } else {
@@ -1348,7 +1374,7 @@ cm::optional<cmTryCompileResult> cmCoreTryCompile::TryCompileCode(
   result.SourceDirectory = sourceDirectory;
   result.BinaryDirectory = this->BinaryDirectory;
   result.Variable = *arguments.CompileResultVariable;
-  result.VariableCached = !arguments.NoCache;
+  result.VariableCached = !arguments.NoCache && !buildSystemFailure;
   result.Output = std::move(output);
   result.ExitCode = res;
   return cm::optional<cmTryCompileResult>(std::move(result));

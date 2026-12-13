@@ -2,6 +2,7 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmCustomCommandGenerator.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -31,7 +32,8 @@ std::string EvaluateSplitConfigGenex(
   cm::string_view input, cmGeneratorExpression const& ge, cmLocalGenerator* lg,
   bool useOutputConfig, std::string const& outputConfig,
   std::string const& commandConfig, cmGeneratorTarget const* target,
-  std::set<BT<std::pair<std::string, bool>>>* utils = nullptr)
+  std::set<BT<std::pair<std::string, bool>>>* utils = nullptr,
+  std::vector<cmCustomCommandGenerator::TargetRange>* targetRanges = nullptr)
 {
   std::string result;
 
@@ -88,6 +90,7 @@ std::string EvaluateSplitConfigGenex(
     // Evaluate this genex in the selected configuration.
     std::unique_ptr<cmCompiledGeneratorExpression> cge =
       ge.Parse(std::string(genex));
+    std::string::size_type const begin = result.size();
     result += cge->Evaluate(lg, *config, target);
 
     // Record targets referenced by the genex.
@@ -99,8 +102,54 @@ std::string EvaluateSplitConfigGenex(
           { gt->GetName(), cross }, cge->GetBacktrace()));
       }
     }
+
+    // Record the text the genex evaluated to, if it named targets, and the
+    // config it was evaluated for.
+    if (targetRanges && !cge->GetTargets().empty()) {
+      targetRanges->push_back(cmCustomCommandGenerator::TargetRange{
+        begin, result.size(), *config,
+        std::vector<cmGeneratorTarget const*>(cge->GetTargets().begin(),
+                                              cge->GetTargets().end()) });
+    }
   }
 
+  return result;
+}
+
+// The TargetRange list of each element of `elements`, the list `arg`
+// expanded to, from `ranges`, those of `arg`.  An element is found in `arg`
+// after the one before it, and takes the parts of the ranges that lie in
+// it.  An element that is not found as written (an escaped `;` in it)
+// takes every range, over its whole text.
+std::vector<std::vector<cmCustomCommandGenerator::TargetRange>>
+ListElementTargetRanges(
+  std::string const& arg, cmList const& elements,
+  std::vector<cmCustomCommandGenerator::TargetRange> const& ranges)
+{
+  std::vector<std::vector<cmCustomCommandGenerator::TargetRange>> result;
+  std::string::size_type next = 0;
+  for (std::string const& element : elements) {
+    std::vector<cmCustomCommandGenerator::TargetRange> elementRanges;
+    std::string::size_type const at = arg.find(element, next);
+    for (cmCustomCommandGenerator::TargetRange const& range : ranges) {
+      if (at == std::string::npos) {
+        elementRanges.push_back(cmCustomCommandGenerator::TargetRange{
+          0, element.size(), range.Config, range.Targets });
+        continue;
+      }
+      std::string::size_type const begin = std::max(range.Begin, at);
+      std::string::size_type const end =
+        std::min(range.End, at + element.size());
+      if (begin < end) {
+        elementRanges.push_back(cmCustomCommandGenerator::TargetRange{
+          begin - at, end - at, range.Config, range.Targets });
+      }
+    }
+    if (at != std::string::npos) {
+      next = at + element.size();
+    }
+    result.push_back(std::move(elementRanges));
+  }
   return result;
 }
 
@@ -184,16 +233,23 @@ cmCustomCommandGenerator::cmCustomCommandGenerator(
   cmCustomCommandLines const& cmdlines = this->CC->GetCommandLines();
   for (cmCustomCommandLine const& cmdline : cmdlines) {
     cmCustomCommandLine argv;
+    std::vector<std::vector<TargetRange>> argvTargetRanges;
     // For the command itself, we default to the COMMAND_CONFIG.
     bool useOutputConfig = false;
     for (std::string const& clarg : cmdline) {
+      std::vector<TargetRange> targetRanges;
       std::string parsed_arg = EvaluateSplitConfigGenex(
         clarg, ge, this->LG, useOutputConfig, this->OutputConfig,
-        this->CommandConfig, target, &this->Utilities);
+        this->CommandConfig, target, &this->Utilities, &targetRanges);
       if (this->CC->GetCommandExpandLists()) {
-        cm::append(argv, cmList{ parsed_arg });
+        cmList const elements{ parsed_arg };
+        cm::append(
+          argvTargetRanges,
+          ListElementTargetRanges(parsed_arg, elements, targetRanges));
+        cm::append(argv, elements);
       } else {
         argv.push_back(std::move(parsed_arg));
+        argvTargetRanges.push_back(std::move(targetRanges));
       }
 
       if (distinctConfigs) {
@@ -217,9 +273,11 @@ cmCustomCommandGenerator::cmCustomCommandGenerator(
       // lists on an empty command may have left this empty.
       // FIXME: Should we define behavior for removing empty commands?
       argv.emplace_back();
+      argvTargetRanges.emplace_back();
     }
 
     this->CommandLines.push_back(std::move(argv));
+    this->ArgumentTargetRanges.push_back(std::move(argvTargetRanges));
   }
 
   if (transformDepfile && !this->CommandLines.empty() &&
@@ -248,6 +306,8 @@ cmCustomCommandGenerator::cmCustomCommandGenerator(
     argv.push_back(this->GetFullDepfile());
     argv.push_back(this->GetInternalDepfile());
 
+    // No argument of this command names a target.
+    this->ArgumentTargetRanges.emplace_back(argv.size());
     this->CommandLines.push_back(std::move(argv));
   }
 
@@ -384,16 +444,29 @@ static std::string escapeForShellOldStyle(std::string const& str)
 }
 
 std::vector<std::string> cmCustomCommandGenerator::GetArgv(
-  unsigned int c, std::size_t* commandIndex) const
+  unsigned int c, std::vector<std::vector<TargetRange>>* targetRanges) const
 {
   std::vector<std::string> argv = this->GetCrossCompilingEmulator(c);
-  if (commandIndex) {
-    *commandIndex = argv.size();
+  if (targetRanges) {
+    targetRanges->assign(argv.size(), std::vector<TargetRange>());
   }
   cmCustomCommandLine const& commandLine = this->CommandLines[c];
   for (unsigned int j = 0; j < commandLine.size(); ++j) {
     char const* location = j == 0 ? this->GetArgv0Location(c) : nullptr;
     argv.emplace_back(location ? std::string(location) : commandLine[j]);
+    if (!targetRanges) {
+      continue;
+    }
+    if (location) {
+      // GetArgv0Location replaced the plain name of an executable target
+      // with its location for the command config.
+      cmGeneratorTarget const* gt =
+        this->LG->FindGeneratorTargetToUse(commandLine[0]);
+      targetRanges->push_back(
+        { TargetRange{ 0, argv.back().size(), this->CommandConfig, { gt } } });
+    } else {
+      targetRanges->push_back(this->ArgumentTargetRanges[c][j]);
+    }
   }
   return argv;
 }
